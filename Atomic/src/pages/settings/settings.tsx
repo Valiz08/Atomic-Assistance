@@ -83,7 +83,11 @@ export default function Settings() {
         }
         setIaActive(r.ia);
         setSavedPdfs(r.pdfs || []);
-        setSelectedPdfId(r.pdfs.find(pdf => pdf.active)?.id || r.pdfs.at(-1)?.id || null);
+        setSelectedPdfId(
+          r.pdfs.find(pdf => pdf.active)?.id ||
+          r.pdfs[r.pdfs.length - 1]?.id ||
+          null
+        );
       });
       getWorkers(session.id).then(setWorkers);
       getHours(session.id).then(setSchedule);
