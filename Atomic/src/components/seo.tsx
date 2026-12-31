@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 
 const titles: Record<string, string> = {
-  '/': 'Atomic Assistance | WhatsApp y agenda para talleres',
+  '/': 'Atomic Assistance | Atención al cliente para tu negocio',
   '/login': 'Acceder | Atomic Assistance',
   '/dashboard': 'Resumen | Atomic Assistance',
   '/chat': 'Conversaciones | Atomic Assistance',

@@ -9,13 +9,13 @@ let phase = 'HTTP';
   const base = `http://127.0.0.1:${server.address().port}`;
   const root = await fetch(base);
   const html = await root.text();
-  assert.match(html, /Tu taller en marcha/);
+  assert.match(html, /Tu negocio en marcha/);
   assert.match(html, /lang="es"/);
   assert.match(root.headers.get('content-security-policy'), /script-src 'self'/);
   assert.equal((await fetch(base + '/not-a-page')).status, 404);
   const login = await fetch(base + '/login');
   assert.equal(login.headers.get('x-robots-tag'), 'noindex, nofollow');
-  assert.doesNotMatch(await login.text(), /Tu taller en marcha/);
+  assert.doesNotMatch(await login.text(), /Tu negocio en marcha/);
   assert.equal((await fetch(base + '/favicon.svg')).status, 200);
   phase = 'inicio de Edge';
   browser = await puppeteer.launch({ executablePath: process.env.WHATSAPP_WEB_EXECUTABLE_PATH || 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', headless: true, timeout: 10000 });
@@ -27,6 +27,11 @@ let phase = 'HTTP';
   await page.goto(base, { waitUntil: 'networkidle2' });
   await page.waitForSelector('h1');
   assert.equal(await page.$eval('html', element => element.lang), 'es');
+  for (const width of [390, 1440]) {
+    await page.setViewport({ width, height: 1000 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `Overflow at ${width}px`);
+    await page.screenshot({ path: require('node:path').join(require('node:os').tmpdir(), `atomic-landing-${width}.png`), fullPage: true });
+  }
   phase = 'acceso';
   await page.click('a[href="/login"]');
   await page.waitForSelector('#username');
