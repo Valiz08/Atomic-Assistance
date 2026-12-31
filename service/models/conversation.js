@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 
 const ConversationSchema = new mongoose.Schema({
+  businessId: String,
   id: String,
   number: String,
   name: String,

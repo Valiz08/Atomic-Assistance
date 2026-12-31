@@ -26,3 +26,11 @@ Thumbs.db
 
 # Optional: exclude coverage reports
 coverage/
+# Sesiones locales de WhatsApp Web
+.wwebjs_auth/
+.wwebjs_cache/
+
+# Documentos privados y exportaciones locales
+uploads/
+*.audit.json
+security-audit.json

@@ -1,10 +1,11 @@
 const express = require('express');
 const router = express.Router();
-const { verifyWebhook, receiveMessage, getConfig, saveConfig } = require('../controllers/whatsapp.controller');
-
-router.get('/webhook/:userId', verifyWebhook);
-router.post('/webhook/:userId', receiveMessage);
-router.get('/whatsapp-config/:userId', getConfig);
-router.post('/whatsapp-config/:userId', saveConfig);
-
+const { checkPath } = require('../services/session');
+const controller = require('../controllers/whatsapp.controller');
+router.param('userId', checkPath);
+router.get('/whatsapp-config/:userId', controller.getConfig);
+router.post('/whatsapp-config/:userId', controller.saveConfig);
+router.post('/whatsapp/:userId/connect', controller.connectWeb);
+router.post('/whatsapp/:userId/disconnect', controller.disconnect);
+router.post('/whatsapp/:userId/check', controller.checkConnection);
 module.exports = router;

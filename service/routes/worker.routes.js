@@ -1,5 +1,7 @@
 const express = require('express');
 const router = express.Router();
+const { checkPath } = require('../services/session');
+router.param('userId', checkPath);
 const { getWorkers, addWorker, updateWorker, removeWorker, getBusinessHours, saveBusinessHours } = require('../controllers/worker.controller');
 
 router.get('/workers/:userId', getWorkers);

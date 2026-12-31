@@ -4,7 +4,7 @@ export interface commonResponse<T> {
     message: string;
     userId?: string;
     role?: 'user' | 'superroot';
-    businessType?: 'taller' | 'clinica';
+    businessType?: 'taller' | 'clinica' | 'restaurante';
     businessName?: string;
     pdfId?: string;
     name?: string;

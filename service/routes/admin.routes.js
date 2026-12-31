@@ -1,10 +1,12 @@
-const express = require('express');
+﻿const express = require('express');
 const router = express.Router();
-const { getClients, createClient, updateClient, deleteClient } = require('../controllers/admin.controller');
-
-router.get('/admin/clients', getClients);
-router.post('/admin/clients', createClient);
-router.patch('/admin/clients/:clientId', updateClient);
-router.delete('/admin/clients/:clientId', deleteClient);
-
+const c = require('../controllers/admin.controller');
+router.use('/admin', (req, res, next) => req.identity.role === 'superroot' ? next() : res.sendStatus(403));
+router.get('/admin/clients', c.getClients);
+router.post('/admin/clients', c.createClient);
+router.patch('/admin/clients/:clientId', c.updateClient);
+router.delete('/admin/clients/:clientId', c.deleteClient);
+router.get('/admin/clients/:clientId/bills', c.getBills);
+router.post('/admin/clients/:clientId/bills', c.createBill);
+router.patch('/admin/clients/:clientId/bills/:billId', c.updateBill);
 module.exports = router;

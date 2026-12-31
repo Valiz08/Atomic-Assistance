@@ -1,0 +1,13 @@
+﻿.page { max-width: 1000px; padding: 32px 24px; margin: auto; color: var(--text-primary); }
+.page h1 { font-size: 2rem; letter-spacing: -.03em; }
+.page p { line-height: 1.65; }
+.controls, .list header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; justify-content: space-between; }
+.controls button { padding: 10px 16px; min-height: 44px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-raised); color: var(--text-primary); font: inherit; cursor: pointer; }
+.controls a { color: var(--text-primary); text-underline-offset: 4px; }
+.list { list-style: none; padding: 0; }
+.list li { padding: 24px; margin: 20px 0; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-raised); overflow-wrap: anywhere; }
+.list li.unread { border-left: 4px solid #287765; }
+.list h2 { font-size: 1.2rem; margin: 0; }
+.list time { color: var(--text-muted); font-size: .85rem; }
+.message { white-space: pre-wrap; }
+@media (max-width: 600px) { .page { padding: 24px 16px; } .list li { padding: 16px; } }

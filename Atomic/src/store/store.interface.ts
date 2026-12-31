@@ -1,9 +1,3 @@
-export interface ISession {
-    id: string;
-    user: string;
-    token: string;
-    history: string[];
-    role: 'user' | 'superroot';
-    businessType: 'taller' | 'clinica';
-    businessName: string;
-}
+import type { AuthTypes } from '../services/interfaces/auth.interfaces';
+
+export type ISession = AuthTypes.login;

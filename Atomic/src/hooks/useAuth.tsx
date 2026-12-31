@@ -1,43 +1,51 @@
-import React, { createContext, useContext, useState } from 'react';
-import { useDispatch } from 'react-redux';
+import React, { createContext, useContext, useEffect, useState } from 'react';
+import { useDispatch, useSelector } from 'react-redux';
 import { auth } from '../store/slices/app.slice';
-
-const TWO_HOURS = 2 * 60 * 60 * 1000;
-
-const isSessionValid = (): boolean => {
-  try {
-    const raw = localStorage.getItem('session');
-    if (!raw) return false;
-    const session = JSON.parse(raw);
-    return Date.now() - session.loginTime <= TWO_HOURS;
-  } catch {
-    return false;
-  }
-};
+import type { RootState } from '../store/store';
 
 interface AuthContextType {
   isAuthenticated: boolean;
-  setAuthenticated: (value: boolean) => void;
-  logout: () => void;
+  logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(isSessionValid);
   const dispatch = useDispatch();
+  const session = useSelector((state: RootState) => state.user.session);
+  const [ready, setReady] = useState(false);
 
-  const setAuthenticated = (value: boolean) => setIsAuthenticated(value);
+  useEffect(() => {
+    const controller = new AbortController();
+    const restore = async () => {
+      try {
+        const response = await fetch('/api/session', { signal: controller.signal });
+        if (response.ok) dispatch(auth(await response.json()));
+      } catch {
+        // La página de acceso sigue disponible si falla la conexión.
+      } finally {
+        if (!controller.signal.aborted) setReady(true);
+      }
+    };
+    restore();
+    return () => controller.abort();
+  }, [dispatch]);
 
-  const logout = () => {
-    localStorage.removeItem('session');
-    dispatch(auth({ id: undefined, username: '', password: '' }));
-    setIsAuthenticated(false);
+  useEffect(() => {
+    if (!session) return;
+    const timer = window.setTimeout(() => dispatch(auth(null)), Math.max(0, session.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [dispatch, session]);
+
+  const logout = async () => {
+    const response = await fetch('/api/logout', { method: 'POST' });
+    if (!response.ok) throw new Error('No se pudo cerrar la sesión');
+    dispatch(auth(null));
   };
 
   return (
-    <AuthContext.Provider value={{ isAuthenticated, setAuthenticated, logout }}>
-      {children}
+    <AuthContext.Provider value={{ isAuthenticated: !!session, logout }}>
+      {ready && children}
     </AuthContext.Provider>
   );
 };

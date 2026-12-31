@@ -1,7 +1,7 @@
 .dashboard {
   padding: 2.5rem;
   background-color: var(--bg-surface);
-  min-height: calc(100vh - 54px);
+  min-height: calc(100dvh - var(--header-height));
 }
 
 .pageHeader {
@@ -25,13 +25,14 @@
 /* ─── GRID ─── */
 .grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1.5rem;
 }
 
 /* ─── PANELS ─── */
 .previewPanel,
 .controlPanel {
+  min-width: 0;
   background: var(--bg-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -66,7 +67,7 @@
 
 .pageCount {
   font-size: 0.75rem;
-  color: var(--accent-hover);
+  color: var(--accent-ink);
   background: var(--accent-subtle);
   border: 1px solid var(--border-accent);
   padding: 2px 8px;
@@ -192,7 +193,15 @@
 .pdfItem:hover { border-color: var(--border-strong); background: var(--bg-hover); }
 .pdfItemActive { border-color: var(--border-accent) !important; background: var(--accent-subtle) !important; }
 
+.pdfItemName:focus-visible { outline: 2px solid var(--accent); }
+
 .pdfItemName {
+  min-width: 0;
+  border: none;
+  background: none;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
   flex: 1;
   font-size: 0.85rem;
   font-weight: 500;
@@ -229,7 +238,7 @@
 
 .replaceBtn:hover {
   border-color: var(--accent);
-  color: var(--accent-hover);
+  color: var(--accent-ink);
 }
 
 /* ─── DROP ZONE ─── */
@@ -377,8 +386,8 @@
 
 .uploadBtn:hover:not(:disabled) {
   background: var(--accent-hover);
-  transform: translateY(-1px);
-  box-shadow: 0 0 20px rgba(99, 102, 241, 0.25);
+  transform: none;
+  box-shadow: none;
 }
 
 .uploadBtn:disabled {
@@ -446,7 +455,7 @@
 .toggleIAButton {
   padding: 6px 14px;
   background: var(--accent-subtle);
-  color: var(--accent-hover);
+  color: var(--accent-ink);
   border: 1px solid var(--border-accent);
   border-radius: var(--radius-sm);
   cursor: pointer;
@@ -460,14 +469,14 @@
 
 .toggleIAActive {
   background: rgba(16, 185, 129, 0.12);
-  color: #10b981;
+  color: var(--green);
   border-color: rgba(16, 185, 129, 0.4);
 }
 
 .toggleIAActive:hover {
   background: #10b981;
   color: white;
-  border-color: #10b981;
+  border-color: var(--green);
 }
 
 .toggleIABlocked {
@@ -531,7 +540,7 @@
 
 .dayToggleOn {
   background: rgba(16, 185, 129, 0.12);
-  color: #10b981;
+  color: var(--green);
   border-color: rgba(16, 185, 129, 0.35);
 }
 .dayToggleOn:hover { background: #10b981; color: white; }
@@ -611,7 +620,7 @@
   border-radius: 50%;
   background: var(--accent-subtle);
   border: 1px solid var(--border-accent);
-  color: var(--accent-hover);
+  color: var(--accent-ink);
   font-size: 0.75rem;
   font-weight: 700;
   display: flex;
@@ -681,7 +690,7 @@
 .guideTitle {
   font-size: 0.8rem;
   font-weight: 600;
-  color: var(--accent-hover);
+  color: var(--accent-ink);
   margin: 0 0 0.6rem;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -707,7 +716,7 @@
   border-radius: 4px;
   padding: 1px 5px;
   font-size: 0.75rem;
-  color: var(--accent-hover);
+  color: var(--accent-ink);
   word-break: break-all;
 }
 
@@ -775,7 +784,7 @@
 /* ─── Mobile ─── */
 @media (max-width: 768px) {
   .dashboard { padding: 1.25rem; }
-  .grid { grid-template-columns: 1fr; }
+  .grid { grid-template-columns: minmax(0, 1fr); }
   .previewPanel { min-height: 320px; }
   .controlPanel { min-height: unset; }
   .iaSection { flex-direction: column; align-items: flex-start; }
@@ -788,3 +797,67 @@
   .previewPanel, .controlPanel { padding: 1.25rem; }
   .dropZone { padding: 1.5rem 1rem; }
 }
+
+.pdfState {
+  font-size: .75rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin: 0;
+}
+.pdfState[data-active="true"] { color: var(--accent); font-weight: 600; }
+.pdfState[data-error="true"], .review [role="alert"] { color: #ef4444; }
+.review, .testForm {
+  display: grid;
+  gap: .75rem;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: .875rem;
+}
+.review p, .menuList small { color: var(--text-secondary); line-height: 1.5; margin: 0; }
+.menuList {
+  max-height: 15rem;
+  overflow-y: auto;
+  padding-inline: .75rem;
+  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+}
+.menuList > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  gap: .25rem .75rem;
+  padding-block: .7rem;
+  overflow-wrap: anywhere;
+}
+.menuList > div + div { border-top: 1px solid var(--border); }
+.menuList small { grid-column: 1 / -1; }
+.menuList b { font-variant-numeric: tabular-nums; }
+.testForm > div { display: flex; gap: .5rem; }
+.testForm input { min-width: 0; flex: 1; }
+.testForm button { width: auto; padding-inline: .9rem; }
+.testForm output { white-space: pre-wrap; line-height: 1.6; overflow-wrap: anywhere; }
+
+.whatsappQr { text-align: center; }
+.whatsappQr img { max-width: 100%; height: auto; }
+.whatsappActions { display: flex; flex-wrap: wrap; gap: .75rem; }
+.whatsappActions button { flex: 1 1 180px; }
+
+.controlPanel > a { overflow-wrap: anywhere; }
+.whatsappPanel fieldset, .whatsappPanel label { min-width: 0; }
+/* Shared workspace proportions. */
+.dashboard { max-width:1440px; margin:auto; padding:40px clamp(20px,4vw,64px); background:var(--bg-base); }
+.pageTitle { font-size:30px; font-weight:600; letter-spacing:-1px; }
+.pageSubtitle { font-size:15px; color:var(--text-secondary); }
+.panelTitle { text-transform:none; letter-spacing:0; font-size:16px; color:var(--text-primary); }
+.previewPanel,.controlPanel { border-radius:10px; }
+button,input,select { scroll-margin-block:140px; }
+@media(max-width:680px) { .dashboard { padding:28px 16px; } }
+.views { background:var(--bg-base); }
+:global([data-theme="light"]) .views { background:var(--bg-base); }
+.dayToggleBtn { min-height:32px; font-size:12px; }
+.dayToggleOn { color:var(--green); background:var(--green-subtle); border-color:var(--border-accent); }
+.dayToggleOn:hover { color:var(--text-primary); background:var(--green-subtle); }
+.scheduleHours select { min-height:36px; }
+.label { text-transform:none; letter-spacing:0; }
+@media (pointer:coarse) { .dayToggleBtn,.scheduleHours select { min-height:44px; } }

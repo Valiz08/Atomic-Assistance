@@ -1,3 +1,4 @@
+import { io } from 'socket.io-client';
 import { useSelector } from "react-redux";
 import Header from "../../components/header/header";
 import { useAppointments } from "../../hooks/useAppointments";
@@ -6,7 +7,7 @@ import type { Worker } from "../../hooks/useWorkers";
 import { useBusinessHours } from "../../hooks/useBusinessHours";
 import type { DaySchedule } from "../../hooks/useBusinessHours";
 import styles from "./calendar.module.css";
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import type { RootState } from "../../store/store";
 
 const FALLBACK_HOURS = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
@@ -40,6 +41,10 @@ interface Appointment {
   workerId: string | null;
   workerName: string | null;
   source: string;
+  vehicle?: string;
+  notification?: string;
+  decidedAt?: string;
+  reminderState?: string;
 }
 
 function getWeekStart(date: Date): Date {
@@ -74,25 +79,33 @@ const WORKER_COLORS = [
 ];
 
 export default function CalendarPage() {
-  const session = useSelector((state: RootState) => state.user.session) as any;
+  const session = useSelector((state: RootState) => state.user.session);
+  const isRestaurant = session?.businessType === 'restaurante';
   const isClinica = session?.businessType === 'clinica';
-  const SERVICES = isClinica ? SERVICES_CLINICA : SERVICES_TALLER;
-  const workerLabel = isClinica ? 'especialista' : 'mecánico';
-  const workersLabel = isClinica ? 'especialistas' : 'mecánicos';
+  const SERVICES = isRestaurant ? ['Reserva de mesa'] : isClinica ? SERVICES_CLINICA : SERVICES_TALLER;
+  const workerLabel = isRestaurant ? 'empleado' : isClinica ? 'especialista' : 'mecánico';
+  const workersLabel = isRestaurant ? 'empleados' : isClinica ? 'especialistas' : 'mecánicos';
 
-  const { getAppointments, createAppointment, updateAppointment, deleteAppointment } = useAppointments();
+  const { getAppointments, getPending, createAppointment, updateAppointment, deleteAppointment } = useAppointments();
   const { getWorkers } = useWorkers();
   const { getHours } = useBusinessHours();
 
   const [weekStart, setWeekStart] = useState(() => getWeekStart(new Date()));
   const [appointments, setAppointments] = useState<Appointment[]>([]);
+  const [pending, setPending] = useState<Appointment[]>([]);
+  const [error, setError] = useState('');
+  const actionLock = useRef(false);
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [businessHours, setBusinessHours] = useState<DaySchedule[]>([]);
+  const [timeZone, setTimeZone] = useState('Europe/Madrid');
+  const [closedDates, setClosedDates] = useState<Record<string, string>>({});
+  const [calendarReady, setCalendarReady] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [selected, setSelected] = useState<Appointment | null>(null);
   const [creating, setCreating] = useState<{ date: Date; worker: Worker | null } | null>(null);
   const [form, setForm] = useState({
     clientName: '', clientPhone: '', service: SERVICES[0],
-    duration: 60, notes: '', workerId: '', workerName: '',
+    duration: 60, notes: '', vehicle: '', workerId: '', workerName: '',
     formDate: '', formTime: '',
   });
   const [saving, setSaving] = useState(false);
@@ -106,38 +119,71 @@ export default function CalendarPage() {
 
   const loadAll = useCallback(async () => {
     if (!session?.id) return;
-    const [workerList, hoursList] = await Promise.all([
-      getWorkers(session.id),
-      getHours(session.id),
-    ]);
-    setWorkers(workerList);
-    setBusinessHours(hoursList);
-    const start = new Date(weekStart);
-    const end = new Date(weekStart);
-    end.setDate(end.getDate() + 6);
-    end.setHours(23, 59, 59, 999);
-    const data = await getAppointments(session.id, start.toISOString(), end.toISOString());
-    setAppointments(data);
-  }, [session?.id, weekStart]);
+    try {
+      const [workerList, hoursList] = await Promise.all([
+        getWorkers(session.id),
+        getHours(session.id),
+      ]);
+      setWorkers(workerList);
+      setBusinessHours(hoursList);
+      const start = new Date(weekStart);
+      const end = new Date(weekStart);
+      end.setDate(end.getDate() + 6);
+      end.setHours(23, 59, 59, 999);
+      const years = [...new Set([start.getFullYear(), end.getFullYear()])];
+      const calendarData = await Promise.all(years.map(async year => {
+        const r = await fetch('/api/calendar-settings?year=' + year);
+        if (!r.ok) throw new Error('No se pudo cargar el calendario de festivos.');
+        return r.json();
+      }));
+      const config = calendarData[0].calendar;
+      setTimeZone(config.timeZone || 'Europe/Madrid');
+      const closed: Record<string, string> = {};
+      for (const date of getWeekDates(weekStart)) {
+        const key = dayKey(date);
+        const holiday = calendarData.flatMap(c => c.holidays).find(h => h.date === key);
+        const closure = config.closures?.find((c: { start: string; end: string; name: string }) => c.start <= key && c.end >= key);
+        if (!config.municipality || !config.country) closed[key] = 'Ubicación del taller pendiente de configurar';
+        else if (closure || holiday) closed[key] = (closure || holiday).name;
+      }
+      setClosedDates(closed); setCalendarReady(true);
+      const data = await getAppointments(session.id, dayKey(start), dayKey(new Date(end.getFullYear(), end.getMonth(), end.getDate() + 1)));
+      const requests = await getPending(session.id);
+      setAppointments(data);
+      setPending(requests);
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Error al cargar la agenda.'); }
+  }, [session?.id, weekStart, getWorkers, getHours, getAppointments, getPending]);
 
-  useEffect(() => { loadAll(); }, [loadAll]);
+  useEffect(() => {
+    const socket = io(window.location.origin);
+    socket.on('connect', loadAll);
+    socket.on('appointment_created', loadAll);
+    socket.on('calendar_changed', loadAll);
+    void loadAll();
+    return () => { socket.disconnect(); };
+  }, [loadAll]);
 
-  const getApptAt = (day: Date, hour: number, worker: Worker | null): Appointment | undefined =>
-    appointments.find(a => {
-      const d = new Date(a.date);
-      const hourMatch = sameDay(d, day) && d.getHours() === hour;
+  const getApptsAt = (day: Date, hour: number, worker: Worker | null): Appointment[] =>
+    appointments.filter(a => {
+      if (a.status !== 'confirmed') return false;
+      const d = civilDate(a.date);
+      const slot = new Date(day);
+      slot.setHours(hour, 0, 0, 0);
+      const hourMatch = +d < +slot + 3600000 && +d + a.duration * 60000 > +slot;
       if (!hourMatch) return false;
       if (worker === null) return !a.workerId; // unassigned slot
       return a.workerId === worker.id || (!a.workerId && workers.length === 0);
     });
 
   const openCreateModal = (date: Date, worker: Worker | null) => {
+    setError('');
     const pad = (n: number) => n.toString().padStart(2, '0');
     const formDate = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
     const formTime = `${pad(date.getHours())}:00`;
+    setEditingId(null);
     setCreating({ date, worker });
     setForm({
-      clientName: '', clientPhone: '', service: SERVICES[0], duration: 60, notes: '',
+      clientName: '', clientPhone: '', service: SERVICES[0], duration: 60, notes: '', vehicle: '',
       workerId: worker?.id || '',
       workerName: worker?.name || '',
       formDate,
@@ -146,7 +192,7 @@ export default function CalendarPage() {
   };
 
   const handleCellClick = (day: Date, hour: number, worker: Worker | null) => {
-    const existing = getApptAt(day, hour, worker);
+    const existing = getApptsAt(day, hour, worker)[0];
     if (existing) {
       setSelected(existing);
     } else {
@@ -164,38 +210,74 @@ export default function CalendarPage() {
 
   const handleCreate = async () => {
     if (!form.clientName || !session?.id || !form.formDate || !form.formTime) return;
+    if (actionLock.current) return;
+    actionLock.current = true;
+    setError('');
     setSaving(true);
-    const [h, m] = form.formTime.split(':').map(Number);
-    const apptDate = new Date(form.formDate);
-    apptDate.setHours(h, m, 0, 0);
-    await createAppointment({
-      userId: session.id,
-      clientName: form.clientName,
-      clientPhone: form.clientPhone,
-      service: form.service,
-      date: apptDate.toISOString(),
-      duration: form.duration,
-      notes: form.notes,
-      workerId: form.workerId || undefined,
-      workerName: form.workerName || undefined,
-    });
-    setSaving(false);
-    setCreating(null);
-    loadAll();
+    try {
+      const [h, m] = form.formTime.split(':').map(Number);
+      const apptDate = new Date(form.formDate);
+      apptDate.setHours(h, m, 0, 0);
+      const payload = {
+        userId: session.id,
+        clientName: form.clientName,
+        clientPhone: form.clientPhone,
+        service: form.service,
+        date: apptDate.toISOString(),
+        day: form.formDate, time: form.formTime,
+        duration: form.duration,
+        notes: form.notes,
+        vehicle: form.vehicle,
+        workerId: form.workerId || undefined,
+        workerName: form.workerName || undefined,
+      };
+      if (editingId) await updateAppointment(editingId, payload); else await createAppointment(payload);
+      setCreating(null);
+      await loadAll();
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Error al guardar.'); }
+    finally { actionLock.current = false; setSaving(false); }
+  };
+
+  const dayKey = (date: Date) => [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
+  const civilDate = (value: string) => new Date(new Date(value).toLocaleString('sv-SE', { timeZone }).replace(' ', 'T'));
+  const editSelected = () => {
+    if (!selected) return;
+    const date = civilDate(selected.date);
+    openCreateModal(date, workers.find(w => w.id === selected.workerId) || null);
+    setEditingId(selected._id);
+    setForm({ clientName: selected.clientName, clientPhone: selected.clientPhone, service: selected.service, duration: selected.duration, notes: selected.notes, vehicle: selected.vehicle || '', workerId: selected.workerId || '', workerName: selected.workerName || '', formDate: dayKey(date), formTime: date.toTimeString().slice(0, 5) });
+    setSelected(null);
   };
 
   const handleStatusChange = async (status: string) => {
-    if (!selected) return;
-    await updateAppointment(selected._id, { status });
-    setSelected(null);
-    loadAll();
+    if (!selected || actionLock.current) return;
+    actionLock.current = true;
+    setSaving(true);
+    setError('');
+    try {
+      const data = await updateAppointment(selected._id, {
+        status, expectedStatus: selected.status,
+        ...(status === 'confirmed' && selected.status === 'pending' && {
+          duration: selected.duration, workerId: selected.workerId,
+        }),
+      });
+      setSelected(data);
+      await loadAll();
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Error al actualizar.'); }
+    finally { actionLock.current = false; setSaving(false); }
   };
 
   const handleDelete = async () => {
-    if (!selected) return;
-    await deleteAppointment(selected._id);
-    setSelected(null);
-    loadAll();
+    if (!selected || actionLock.current) return;
+    actionLock.current = true;
+    setSaving(true);
+    setError('');
+    try {
+      await deleteAppointment(selected._id);
+      setSelected(null);
+      await loadAll();
+    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Error al eliminar.'); }
+    finally { actionLock.current = false; setSaving(false); }
   };
 
   // Rango de horas visible = unión de todos los días activos
@@ -212,6 +294,7 @@ export default function CalendarPage() {
 
   // Día entero cerrado (enabled=false en la config)
   const isDayClosed = (day: Date): boolean => {
+    if (!calendarReady || closedDates[dayKey(day)]) return true;
     if (businessHours.length === 0) return false;
     const s = scheduleFor(day);
     return !s || !s.enabled;
@@ -259,11 +342,29 @@ export default function CalendarPage() {
           </div>
         </div>
 
+        {error && <p role="alert">{error} <button type="button" onClick={() => { setError(''); void loadAll(); }}>Actualizar agenda</button></p>}
+        <section className={styles.requests} aria-label="Solicitudes pendientes">
+          <h3>Reservas anteriores sin agendar · {pending.length}</h3>
+          {pending.length === 0 && <p>Las nuevas citas se confirman automáticamente.</p>}
+          <div className={styles.requestList}>
+            {pending.map(request => <button key={request._id} className={styles.requestCard} onClick={() => { setError(''); setSelected(request); }}>
+              <strong>{request.clientName} · {request.service}</strong>
+              <span>{request.vehicle || request.clientPhone}</span>
+              <span>{new Date(request.date).toLocaleString('es-ES', { timeZone })} · {timeZone}</span>
+              <span>Revisar y reprogramar</span>
+            </button>)}
+          </div>
+        </section>
+        {appointments.some(a => a.notification === 'failed' || a.notification === 'pending') && <section className={styles.requests} aria-label="Avisos de notificación">
+          <h3>Avisos al cliente por revisar</h3>
+          {appointments.filter(a => a.notification === 'failed' || a.notification === 'pending').map(a => <button className={styles.requestCard} key={a._id} onClick={() => { setError(''); setSelected(a); }}>{a.clientName} · {a.service} · Revisar aviso</button>)}
+        </section>}
+
         {/* ── LEGEND ── */}
         <div className={styles.legend}>
-          <span className={`${styles.dot} ${styles.dotConfirmed}`} />Confirmada
-          <span className={`${styles.dot} ${styles.dotPending}`} />Pendiente
-          <span className={`${styles.dot} ${styles.dotCancelled}`} />Cancelada
+          <span className={styles.legendItem}><span className={`${styles.dot} ${styles.dotConfirmed}`} />Confirmada</span>
+          <span className={styles.legendItem}><span className={`${styles.dot} ${styles.dotPending}`} />Pendiente</span>
+          <span className={styles.legendItem}><span className={`${styles.dot} ${styles.dotCancelled}`} />Cancelada</span>
           {workers.length > 0 && workers.map((w, i) => (
             <span key={w.id} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <span className={styles.dot} style={{ background: WORKER_COLORS[i % WORKER_COLORS.length] }} />
@@ -297,7 +398,7 @@ export default function CalendarPage() {
                   <span className={`${styles.dayNum} ${sameDay(day, today) ? styles.dayNumToday : ''}`}>
                     {day.getDate()}
                   </span>
-                  {dayClosed && <span className={styles.closedBadge}>Cerrado</span>}
+                  {dayClosed && <span className={styles.closedBadge} title={closedDates[dayKey(day)]}>Cerrado</span>}
                 </div>
               );
             })}
@@ -323,7 +424,7 @@ export default function CalendarPage() {
                 </div>
                 {weekDates.flatMap((day, di) =>
                   effectiveWorkers.map((worker, wi) => {
-                    const appt = getApptAt(day, hour, worker);
+                    const cellAppointments = getApptsAt(day, hour, worker);
                     const isPast = day < today && !sameDay(day, today);
                     const dayClosed = isDayClosed(day);
                     const hourOutside = !dayClosed && isOutsideHours(day, hour);
@@ -331,18 +432,20 @@ export default function CalendarPage() {
                     return (
                       <div
                         key={`${di}-${wi}`}
-                        className={`${styles.cell} ${isPast ? styles.cellPast : ''} ${dayClosed ? styles.cellDayClosed : ''} ${hourOutside ? styles.cellHourOutside : ''} ${!appt && !blocked ? styles.cellEmpty : ''}`}
+                        className={`${styles.cell} ${isPast ? styles.cellPast : ''} ${dayClosed ? styles.cellDayClosed : ''} ${hourOutside ? styles.cellHourOutside : ''} ${!cellAppointments.length && !blocked ? styles.cellEmpty : ''}`}
                         onClick={() => !blocked && handleCellClick(day, hour, worker)}
                       >
-                        {appt && (
-                          <div
+                        {cellAppointments.map(appt => (
+                          <div key={appt._id} role="button" tabIndex={0}
+                            onClick={event => { event.stopPropagation(); setError(''); setSelected(appt); }}
+                            onKeyDown={event => { if (event.key === 'Enter') { event.stopPropagation(); setError(''); setSelected(appt); } }}
                             className={`${styles.appt} ${styles[`appt_${appt.status}`]}`}
                             style={appt.status !== 'cancelled'
                               ? { borderLeftColor: workerColor(appt.workerId) }
                               : undefined}
                           >
                             <span className={styles.apptTime}>
-                              {`${new Date(appt.date).getHours().toString().padStart(2, '0')}:00`}
+                              {`${civilDate(appt.date).getHours().toString().padStart(2, '0')}:00`}
                               {appt.duration !== 60 ? ` · ${appt.duration < 60 ? `${appt.duration}m` : `${appt.duration / 60}h`}` : ''}
                               {appt.source === 'whatsapp' && ' · WA'}
                             </span>
@@ -350,7 +453,7 @@ export default function CalendarPage() {
                             <span className={styles.apptService}>{appt.service}</span>
                             {appt.clientPhone && <span className={styles.apptPhone}>{appt.clientPhone}</span>}
                           </div>
-                        )}
+                        ))}
                       </div>
                     );
                   })
@@ -360,12 +463,21 @@ export default function CalendarPage() {
           </div>
         </div>
 
+        {appointments.some(a => a.status === 'cancelled') && <section className={styles.requests}>
+          <h3>Solicitudes rechazadas o canceladas de esta semana</h3>
+          <div className={styles.requestList}>{appointments.filter(a => a.status === 'cancelled').map(a =>
+            <button key={a._id} className={styles.requestCard} onClick={() => { setError(''); setSelected(a); }}>
+              {a.clientName} · {a.service} · {new Date(a.date).toLocaleString('es-ES')}
+            </button>
+          )}</div>
+        </section>}
+
         {/* ── CREATE MODAL ── */}
         {creating && (
-          <div className={styles.overlay} onClick={() => setCreating(null)}>
+          <div className={styles.overlay} onClick={() => { if (!saving) setCreating(null); }}>
             <div className={styles.modal} onClick={e => e.stopPropagation()}>
               <div className={styles.modalHeader}>
-                <span className={styles.modalTitle}>Nueva cita</span>
+                <span className={styles.modalTitle}>{editingId ? 'Modificar cita' : 'Nueva cita'}</span>
               </div>
 
               <div className={styles.formRow}>
@@ -375,21 +487,14 @@ export default function CalendarPage() {
                     onChange={e => setForm(f => ({ ...f, formDate: e.target.value }))} />
                 </div>
                 <div className={styles.formGroup}>
-                  <label className={styles.formLabel}>Hora *</label>
-                  <select className={styles.formInput} value={form.formTime}
-                    onChange={e => setForm(f => ({ ...f, formTime: e.target.value }))}>
-                    {Array.from({ length: 17 }, (_, i) => i + 6).map(h => (
-                      <option key={h} value={`${h.toString().padStart(2, '0')}:00`}>
-                        {`${h.toString().padStart(2, '0')}:00`}
-                      </option>
-                    ))}
-                  </select>
+                  <label className={styles.formLabel} htmlFor="appointment-time">Hora *</label>
+                  <input id="appointment-time" type="time" step="900" className={styles.formInput} value={form.formTime} onChange={e => setForm(f => ({ ...f, formTime: e.target.value }))} />
                 </div>
               </div>
 
               <div className={styles.formGroup}>
-                <label className={styles.formLabel}>Nombre del cliente *</label>
-                <input className={styles.formInput} value={form.clientName}
+                <label className={styles.formLabel} htmlFor="appointment-name">Nombre del cliente *</label>
+                <input id="appointment-name" className={styles.formInput} value={form.clientName}
                   onChange={e => setForm(f => ({ ...f, clientName: e.target.value }))}
                   placeholder="Ej: María García" autoFocus />
               </div>
@@ -432,6 +537,7 @@ export default function CalendarPage() {
                 </div>
               )}
 
+              {!isClinica && !isRestaurant && <div className={styles.formGroup}><label className={styles.formLabel}>Vehículo</label><input className={styles.formInput} value={form.vehicle} onChange={e => setForm(f => ({ ...f, vehicle: e.target.value }))} placeholder="Marca y modelo" /></div>}
               <div className={styles.formGroup}>
                 <label className={styles.formLabel}>Notas</label>
                 <textarea className={`${styles.formInput} ${styles.formTextarea}`} value={form.notes}
@@ -439,11 +545,12 @@ export default function CalendarPage() {
                   placeholder="Observaciones opcionales…" />
               </div>
 
+              {error && <p role="alert">{error}</p>}
               <div className={styles.modalActions}>
-                <button className={styles.btnSecondary} onClick={() => setCreating(null)}>Cancelar</button>
+                <button className={styles.btnSecondary} disabled={saving} onClick={() => { if (!saving) setCreating(null); }}>Cancelar</button>
                 <button className={styles.btnPrimary} onClick={handleCreate}
                   disabled={!form.clientName || !form.formDate || !form.formTime || saving}>
-                  {saving ? 'Guardando…' : 'Crear cita'}
+                  {saving ? 'Guardando…' : editingId ? 'Guardar cambios' : 'Crear cita'}
                 </button>
               </div>
             </div>
@@ -452,7 +559,7 @@ export default function CalendarPage() {
 
         {/* ── DETAIL MODAL ── */}
         {selected && (
-          <div className={styles.overlay} onClick={() => setSelected(null)}>
+          <div className={styles.overlay} onClick={() => { if (!saving) setSelected(null); }}>
             <div className={styles.modal} onClick={e => e.stopPropagation()}>
               <div className={styles.modalHeader}>
                 <span className={styles.modalTitle}>{selected.clientName}</span>
@@ -466,15 +573,24 @@ export default function CalendarPage() {
                 </div>
               </div>
 
+              {selected.reminderState === 'uncertain' && <p role="alert">No se pudo confirmar el envío del recordatorio. Comprueba WhatsApp antes de enviarlo manualmente.</p>}
+              {selected.reminderState === 'sent' && <p>Recordatorio enviado.</p>}
+              {selected.notification === 'failed' && <p role="alert">La decisión está guardada. No se pudo confirmar el aviso al cliente. Comprueba WhatsApp y contacta con él desde el chat.</p>}
+              {selected.notification === 'pending' && <p role="status">La decisión está guardada y su aviso está pendiente de confirmación. Comprueba WhatsApp antes de repetirlo.</p>}
+              {selected.notification === 'accepted' && <p role="status">WhatsApp ha aceptado el aviso al cliente.</p>}
+              {selected.decidedAt && <p>Decisión registrada el {new Date(selected.decidedAt).toLocaleString('es-ES')}</p>}
+
+
               <div className={styles.detailGrid}>
+                {selected.vehicle && <><span className={styles.detailLabel}>Vehículo</span><span className={styles.detailValue}>{selected.vehicle}</span></>}
                 <span className={styles.detailLabel}>Servicio</span>
                 <span className={styles.detailValue}>{selected.service}</span>
 
                 <span className={styles.detailLabel}>Fecha</span>
                 <span className={styles.detailValue}>
-                  {new Date(selected.date).toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' })}
+                  {new Date(selected.date).toLocaleDateString('es-ES', { timeZone, weekday: 'long', day: 'numeric', month: 'long' })}
                   {' · '}
-                  {new Date(selected.date).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}
+                  {new Date(selected.date).toLocaleTimeString('es-ES', { timeZone, hour: '2-digit', minute: '2-digit' })}
                 </span>
 
                 <span className={styles.detailLabel}>Duración</span>
@@ -511,25 +627,22 @@ export default function CalendarPage() {
                 )}
               </div>
 
+              {error && <p role="alert">{error}</p>}
               <div className={styles.modalActions}>
-                <button className={styles.btnDanger} onClick={handleDelete}>Eliminar</button>
+                {selected.source !== 'whatsapp' && selected.status !== 'confirmed' && <button disabled={saving} className={styles.btnDanger} onClick={handleDelete}>Eliminar</button>}
                 <div className={styles.actionGroup}>
                   {selected.status !== 'cancelled' && (
-                    <button className={styles.btnWarning} onClick={() => handleStatusChange('cancelled')}>
+                    <button className={styles.btnWarning} disabled={saving} onClick={() => handleStatusChange('cancelled')}>
                       Cancelar cita
                     </button>
                   )}
-                  {selected.status === 'pending' && (
-                    <button className={styles.btnSuccess} onClick={() => handleStatusChange('confirmed')}>
-                      Confirmar
-                    </button>
-                  )}
+                  {selected.status !== 'cancelled' && <button className={styles.btnPrimary} disabled={saving} onClick={editSelected}>Modificar cita</button>}
                   {selected.status === 'cancelled' && (
-                    <button className={styles.btnPrimary} onClick={() => handleStatusChange('pending')}>
+                    <button className={styles.btnPrimary} disabled={saving} onClick={() => handleStatusChange('confirmed')}>
                       Reactivar
                     </button>
                   )}
-                  <button className={styles.btnSecondary} onClick={() => setSelected(null)}>Cerrar</button>
+                  <button className={styles.btnSecondary} disabled={saving} onClick={() => { if (!saving) setSelected(null); }}>Cerrar</button>
                 </div>
               </div>
             </div>

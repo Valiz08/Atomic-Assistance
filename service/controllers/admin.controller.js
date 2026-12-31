@@ -1,88 +1,71 @@
-const bcrypt = require('bcryptjs');
-const { v4: uuidv4 } = require('uuid');
+﻿const bcrypt = require('bcryptjs');
+const { randomUUID } = require('node:crypto');
 const User = require('../models/user');
-
-const isSuperroot = async (req, res) => {
-  const requesterId = req.headers['requesterid'];
-  const requester = await User.findOne({ id: requesterId });
-  if (!requester || requester.role !== 'superroot') {
-    res.status(403).json({ message: 'Acceso denegado' });
-    return false;
-  }
-  return true;
-};
-
-exports.getClients = async (req, res, next) => {
-  try {
-    if (!await isSuperroot(req, res)) return;
-    const clients = await User.find({ role: { $ne: 'superroot' } })
-      .select('id user businessType businessName createdAt')
-      .lean();
-    res.status(200).json(clients);
-  } catch (error) {
-    next(error);
+const Billing = require('../models/billingEntry');
+const { revokeSessions } = require('../services/session');
+const { fields, active, validate, statistics, day, bad } = require('../services/adminClients');
+const validPassword = p => typeof p === 'string' && p.length >= 12 && Buffer.byteLength(p) <= 72;
+const handler = fn => async (req, res, next) => {
+  try { await fn(req, res); } catch (e) {
+    if (e.status === 400) return res.status(400).json({ message: e.message });
+    next(e);
   }
 };
-
-exports.createClient = async (req, res, next) => {
-  try {
-    if (!await isSuperroot(req, res)) return;
-    const { username, password, businessType, businessName } = req.body;
-    if (!username || !password || !businessType) {
-      return res.status(400).json({ message: 'Usuario, contraseña y tipo de negocio son obligatorios' });
-    }
-    const existing = await User.findOne({ user: username });
-    if (existing) return res.status(409).json({ message: 'Ese nombre de usuario ya existe' });
-
-    const hash = await bcrypt.hash(password, 10);
-    const client = await new User({
-      id: uuidv4(),
-      user: username,
-      pass: hash,
-      role: 'user',
-      businessType,
-      businessName: businessName?.trim() || '',
-      ia: true,
-    }).save();
-
-    res.status(201).json({
-      id: client.id,
-      user: client.user,
-      businessType: client.businessType,
-      businessName: client.businessName,
-    });
-  } catch (error) {
-    next(error);
+exports.getClients = handler(async (req, res) => {
+  const clients = await User.find(active).select(fields).lean();
+  const stats = await statistics(clients.map(c => c.id), req.query);
+  res.json(clients.map(c => ({ ...c, stats: stats[c.id] })));
+});
+exports.createClient = handler(async (req, res) => {
+  const { username, password } = req.body;
+  if (typeof username !== 'string' || !username.trim() || username.length > 100 || !validPassword(password)) bad('Usuario obligatorio y contraseña de entre 12 caracteres y 72 bytes.');
+  const data = validate(req.body);
+  if (!data.businessName || !data.businessType) bad('Indica el nombre y el tipo de negocio');
+  if (await User.exists({ user: username.trim() })) return res.status(409).json({ message: 'Ese usuario ya existe' });
+  const client = await User.create({ ...data, id: randomUUID(), user: username.trim(), pass: await bcrypt.hash(password, 10), role: 'user', ia: true });
+  res.status(201).json(await User.findOne({ id: client.id }).select(fields).lean());
+});
+exports.updateClient = handler(async (req, res) => {
+  const update = validate(req.body);
+  if (req.body.password) {
+    if (!validPassword(req.body.password)) bad('La contraseña requiere al menos 12 caracteres y un máximo de 72 bytes');
+    update.pass = await bcrypt.hash(req.body.password, 10);
   }
-};
-
-exports.updateClient = async (req, res, next) => {
-  try {
-    if (!await isSuperroot(req, res)) return;
-    const { clientId } = req.params;
-    const { businessType, businessName, password } = req.body;
-    const update = {};
-    if (businessType) update.businessType = businessType;
-    if (businessName !== undefined) update.businessName = businessName;
-    if (password) update.pass = await bcrypt.hash(password, 10);
-    const updated = await User.findOneAndUpdate(
-      { id: clientId, role: { $ne: 'superroot' } },
-      { $set: update },
-      { new: true }
-    ).select('id user businessType businessName');
-    res.status(200).json(updated);
-  } catch (error) {
-    next(error);
-  }
-};
-
-exports.deleteClient = async (req, res, next) => {
-  try {
-    if (!await isSuperroot(req, res)) return;
-    const { clientId } = req.params;
-    await User.findOneAndDelete({ id: clientId, role: { $ne: 'superroot' } });
-    res.status(200).json({ message: 'Cliente eliminado' });
-  } catch (error) {
-    next(error);
-  }
-};
+  if (update.accountStatus === 'suspended') Object.assign(update, { ia: false, whatsappWebEnabled: false });
+  const client = await User.findOneAndUpdate({ ...active, id: req.params.clientId }, { $set: update }, { returnDocument: 'after', runValidators: true }).select(fields);
+  if (!client) return res.sendStatus(404);
+  if (update.pass || update.accountStatus === 'suspended') await revokeSessions(req, client.id);
+  if (update.accountStatus === 'suspended') await require('../services/whatsappWeb').stop(client.id, false);
+  res.json(client);
+});
+exports.deleteClient = handler(async (req, res) => {
+  // Logical deletion preserves the payment ledger and prevents orphaned operational data.
+  const client = await User.findOneAndUpdate({ ...active, id: req.params.clientId }, { $set: { accountStatus: 'deleted', ia: false, whatsappWebEnabled: false, whatsappProvider: 'disabled', logo: '' } });
+  if (!client) return res.sendStatus(404);
+  await revokeSessions(req, client.id);
+  await require('../services/whatsappWeb').stop(client.id, true);
+  res.json({ message: 'Cliente dado de baja' });
+});
+exports.branding = handler(async (req, res) => {
+  const client = await User.findOne({ ...active, id: req.params.clientId, accountStatus: { $nin: ['suspended', 'deleted'] } }).select('businessName logo').lean();
+  res.set('Cache-Control', 'no-store');
+  if (!client) return res.sendStatus(404);
+  res.json({ businessName: client.businessName, logo: client.logo || '' });
+});
+exports.getBills = handler(async (req, res) => {
+  if (!await User.exists({ ...active, id: req.params.clientId })) return res.sendStatus(404);
+  res.json(await Billing.find({ clientId: req.params.clientId }).sort({ dueDate: -1 }).lean());
+});
+exports.createBill = handler(async (req, res) => {
+  if (!await User.exists({ ...active, id: req.params.clientId })) return res.sendStatus(404);
+  const { reference, amountCents, dueDate } = req.body;
+  if (typeof reference !== 'string' || !reference.trim() || reference.length > 150 || !Number.isSafeInteger(amountCents) || amountCents <= 0 || amountCents > 100000000 || !day(dueDate)) bad('Revisa el concepto, importe y vencimiento');
+  res.status(201).json(await Billing.create({ clientId: req.params.clientId, reference: reference.trim(), amountCents, dueDate }));
+});
+exports.updateBill = handler(async (req, res) => {
+  if (!await User.exists({ ...active, id: req.params.clientId })) return res.sendStatus(404);
+  if (!['pending', 'paid'].includes(req.body.status) || !/^[a-f0-9]{24}$/.test(req.params.billId)) bad('Estado de pago inválido');
+  const bill = await Billing.findOneAndUpdate({ _id: req.params.billId, clientId: req.params.clientId }, { $set: { status: req.body.status, paidAt: req.body.status === 'paid' ? new Date() : null } }, { returnDocument: 'after' });
+  if (!bill) return res.sendStatus(404);
+  res.json(bill);
+});

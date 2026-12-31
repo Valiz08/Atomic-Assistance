@@ -1,5 +1,7 @@
 const express = require('express');
 const router = express.Router();
+const { checkPath } = require('../services/session');
+router.param('userId', checkPath);
 const { getAppointments, createAppointment, updateAppointment, deleteAppointment } = require('../controllers/appointment.controller');
 
 router.get('/appointments/:userId', getAppointments);

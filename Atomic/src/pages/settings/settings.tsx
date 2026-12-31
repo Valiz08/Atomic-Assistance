@@ -1,30 +1,34 @@
+import CalendarSettings from './CalendarSettings';
+import PdfReview, { pdfStatus } from './PdfReview';
 import { useSelector } from "react-redux";
 import Header from "../../components/header/header";
-import { useUser } from "../../hooks/useUser";
+import { useUser, getIAState } from "../../hooks/useUser";
 import type { PdfEntry } from "../../hooks/useUser";
-import { useWhatsapp } from "../../hooks/useWhatsapp";
+import WhatsappSettings from "./WhatsappSettings";
 import { useWorkers } from "../../hooks/useWorkers";
 import type { Worker } from "../../hooks/useWorkers";
 import { useBusinessHours } from "../../hooks/useBusinessHours";
 import type { DaySchedule } from "../../hooks/useBusinessHours";
 import styles from "./settings.module.css";
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Document, Page, pdfjs } from 'react-pdf';
+import pdfWorkerUrl from '@atomic/pdf-worker?url';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
 import type { RootState } from "../../store/store";
 
-pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
-  import.meta.url,
-).toString();
+pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+const PDF_OPTIONS = { isEvalSupported: false };
 
 export default function Settings() {
+  const [replacingPdf, setReplacingPdf] = useState<PdfEntry | null>(null);
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [numPages, setNumPages] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [progressFailed, setProgressFailed] = useState(false);
   const [iaActive, setIaActive] = useState(true);
   const [savedPdfs, setSavedPdfs] = useState<PdfEntry[]>([]);
   const [selectedPdfId, setSelectedPdfId] = useState<string | null>(null);
@@ -33,8 +37,7 @@ export default function Settings() {
   const pdfViewerRef = useRef<HTMLDivElement>(null);
 
   const session = useSelector((state: RootState) => state.user.session);
-  const { uploadFile, deletePdf, toggleIA, getIAState } = useUser();
-  const { getConfig, saveConfig } = useWhatsapp();
+  const { uploadFile, deletePdf, toggleIA } = useUser();
   const { getWorkers, addWorker, updateWorker, removeWorker } = useWorkers();
   const { getHours, saveHours } = useBusinessHours();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -51,20 +54,15 @@ export default function Settings() {
   const [scheduleSaved, setScheduleSaved] = useState(false);
 
   const businessType = (session as any)?.businessType || 'taller';
+  const isRestaurant = businessType === 'restaurante';
   const isClinica = businessType === 'clinica';
-  const workerLabel = isClinica ? 'Especialista' : 'Mecánico';
-  const workersLabel = isClinica ? 'Especialistas' : 'Mecánicos';
+  const workerLabel = isRestaurant ? 'Empleado' : isClinica ? 'Especialista' : 'Mecánico';
+  const workersLabel = isRestaurant ? 'Empleados' : isClinica ? 'Especialistas' : 'Mecánicos';
 
   const DAY_LABELS = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
   const HOUR_OPTIONS = Array.from({ length: 18 }, (_, i) => i + 6);
   const DISPLAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
 
-  const [wpPhoneNumberId, setWpPhoneNumberId] = useState('');
-  const [wpToken, setWpToken] = useState('');
-  const [wpVerifyToken, setWpVerifyToken] = useState('');
-  const [wpSaving, setWpSaving] = useState(false);
-  const [wpSaved, setWpSaved] = useState(false);
-  const [wpHasToken, setWpHasToken] = useState(false);
 
   useEffect(() => {
     if (!pdfViewerRef.current) return;
@@ -74,65 +72,108 @@ export default function Settings() {
     });
     ro.observe(pdfViewerRef.current);
     return () => ro.disconnect();
-  }, []);
+  }, [pendingFile, selectedPdfId]);
 
   useEffect(() => {
     if (session?.id) {
       getIAState(session.id).then(r => {
+        if (r.failed) {
+          setUploadError('No se pudieron cargar los documentos.');
+          return;
+        }
         setIaActive(r.ia);
         setSavedPdfs(r.pdfs || []);
-        if (r.pdfs?.length > 0) setSelectedPdfId(r.pdfs[r.pdfs.length - 1].id);
-      });
-      getConfig(session.id).then(r => {
-        setWpPhoneNumberId(r.phoneNumberId || '');
-        setWpVerifyToken(r.verifyToken || '');
-        setWpHasToken(r.hasToken);
+        setSelectedPdfId(r.pdfs.find(pdf => pdf.active)?.id || r.pdfs.at(-1)?.id || null);
       });
       getWorkers(session.id).then(setWorkers);
       getHours(session.id).then(setSchedule);
     }
   }, [session?.id]);
 
-  const handleFile = (f: File) => {
-    if (f.type === 'application/pdf') {
-      setPendingFile(f);
-      setNumPages(null);
-      setUploadError(null);
-      setSelectedPdfId(null);
+  const selectedPdf = savedPdfs.find(pdf => pdf.id === selectedPdfId);
+  const activePdfs = savedPdfs.filter(pdf => pdf.active);
+  const processing = savedPdfs.some(pdf => pdf.status === 'processing');
+
+  useEffect(() => {
+    if (!session?.id || !processing) return;
+    let cancelled = false;
+    let timer: number;
+    const poll = async () => {
+      const state = await getIAState(session.id);
+      if (cancelled) return;
+      if (state.failed) {
+        setProgressFailed(true);
+        timer = window.setTimeout(poll, 5000);
+        return;
+      }
+      setProgressFailed(false);
+      setSavedPdfs(state.pdfs);
+    };
+    timer = window.setTimeout(poll, 2500);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [session?.id, processing, savedPdfs]);
+
+  if (!session) return null;
+
+  const refreshPdfs = async () => {
+    const state = await getIAState(session.id);
+    if (state.failed) throw new Error('No se pudo actualizar la lista.');
+    setSavedPdfs(state.pdfs);
+  };
+
+  const handleFiles = (files: File[]) => {
+    if (replacingPdf && files.length !== 1) { setUploadError('Selecciona un documento para sustituir la versión anterior.'); return; }
+    if (files.length > 10) { setUploadError('Selecciona como máximo 10 documentos por lote.'); return; }
+    for (const f of files) {
+    if (! /\.(pdf|docx|txt|md)$/i.test(f.name)) {
+      setUploadError('Selecciona documentos PDF, DOCX, TXT o Markdown.');
+      return;
     }
+    if (f.size > 15 * 1024 * 1024) {
+      setUploadError('El tamaño máximo es de 15 MB.');
+      return;
+    }
+    }
+    if (uploading) return;
+    setPendingFiles(files);
+    setPendingFile(files[0] || null);
+    setNumPages(null);
+    setUploadError(null);
+    setSelectedPdfId(null);
   };
 
   const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    if (f) handleFile(f);
+    handleFiles(Array.from(e.target.files || []));
     e.target.value = '';
   };
 
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragging(false);
-    const f = e.dataTransfer.files?.[0];
-    if (f) handleFile(f);
+    if (uploading) return;
+    handleFiles(Array.from(e.dataTransfer.files || []));
   };
 
   const handleUpload = async () => {
-    if (!pendingFile) return;
+    if (!pendingFile || uploading) return;
     setUploading(true);
     setUploadError(null);
-    const result = await uploadFile(session.id, pendingFile);
-    setUploading(false);
-    if (result?.ok && result.pdfId && result.name) {
-      const newEntry: PdfEntry = { id: result.pdfId, name: result.name };
-      setSavedPdfs(prev => [...prev, newEntry]);
-      setSelectedPdfId(result.pdfId);
-      setPendingFile(null);
-      setNumPages(null);
-    } else {
-      setUploadError(result?.message || 'Error desconocido al subir el PDF');
+    const failed: File[] = [];
+    const errors: string[] = [];
+    for (const file of pendingFiles) {
+      const result = await uploadFile(session.id, file, replacingPdf?.id);
+      if (!result.ok) { failed.push(file); errors.push(file.name + ': ' + result.message); }
     }
+    if (!failed.length) setReplacingPdf(null);
+    setPendingFiles(failed); setPendingFile(failed[0] || null);
+    await refreshPdfs().catch(() => errors.push('No se pudo actualizar la lista.'));
+    setUploadError(errors.join(' · ') || null);
+    setUploading(false);
+    return;
   };
 
   const handleDeletePdf = async (pdfId: string) => {
+    if (activePdfs.some(p => p.id === pdfId) && !window.confirm('Si eliminas el documento activo, el asistente dejará de usarlo. ¿Continuar?')) return;
     setDeletingPdfId(pdfId);
     const ok = await deletePdf(session.id, pdfId);
     if (ok) {
@@ -141,6 +182,8 @@ export default function Settings() {
         const remaining = savedPdfs.filter(p => p.id !== pdfId);
         setSelectedPdfId(remaining.length > 0 ? remaining[remaining.length - 1].id : null);
       }
+    } else {
+      setUploadError('No se pudo eliminar el documento.');
     }
     setDeletingPdfId(null);
   };
@@ -165,7 +208,7 @@ export default function Settings() {
       <section className={styles.dashboard}>
         <div className={styles.pageHeader}>
           <h2 className={styles.pageTitle}>Configuración</h2>
-          <p className={styles.pageSubtitle}>Gestiona los documentos de tu asistente y el estado de la IA</p>
+          <p className={styles.pageSubtitle}>{isRestaurant ? 'Sube una carta, revisa los precios y prueba las respuestas antes de atender a tus clientes.' : 'Sube los documentos del taller. La IA los usará automáticamente al terminar de procesarlos.'}</p>
         </div>
 
         <div className={styles.grid}>
@@ -177,9 +220,10 @@ export default function Settings() {
               {numPages && <span className={styles.pageCount}>{numPages} {numPages === 1 ? 'página' : 'páginas'}</span>}
             </div>
 
-            {(pendingFile || previewUrl) ? (
+            {(pendingFile && /\.pdf$/i.test(pendingFile.name) || !pendingFile && previewUrl && (selectedPdf?.extension || '.pdf') === '.pdf') ? (
               <div className={styles.views} ref={pdfViewerRef}>
                 <Document
+                  options={PDF_OPTIONS}
                   file={pendingFile ?? previewUrl}
                   onLoadSuccess={({ numPages }) => setNumPages(numPages)}
                   loading={<div className={styles.pdfLoading}><span className={styles.pdfLoadingDot} />Cargando PDF…</div>}
@@ -208,7 +252,7 @@ export default function Settings() {
                   <line x1="16" y1="13" x2="8" y2="13" />
                   <line x1="16" y1="17" x2="8" y2="17" />
                 </svg>
-                <p className={styles.emptyText}>Selecciona un PDF para previsualizarlo</p>
+                <p className={styles.emptyText}>Selecciona un PDF para previsualizarlo. Los demás documentos se pueden descargar.</p>
               </div>
             )}
           </div>
@@ -217,9 +261,9 @@ export default function Settings() {
           <section className={styles.controlPanel}>
 
             <div className={styles.panelHeader}>
-              <span className={styles.panelTitle}>Documentos de entrenamiento</span>
+              <span className={styles.panelTitle}>{isRestaurant ? 'Cartas del restaurante' : 'Documentos del asistente'}</span>
               {savedPdfs.length > 0 && (
-                <span className={styles.pageCount}>{savedPdfs.length} PDF{savedPdfs.length > 1 ? 's' : ''}</span>
+                <span className={styles.pageCount}>{savedPdfs.length} documentos</span>
               )}
             </div>
 
@@ -230,13 +274,18 @@ export default function Settings() {
                   <div
                     key={pdf.id}
                     className={`${styles.pdfItem} ${selectedPdfId === pdf.id && !pendingFile ? styles.pdfItemActive : ''}`}
-                    onClick={() => { setSelectedPdfId(pdf.id); setPendingFile(null); setNumPages(null); }}
+                    onClick={() => { setSelectedPdfId(pdf.id); setPendingFile(null); setPendingFiles([]); setReplacingPdf(null); setNumPages(null); }}
                   >
-                    <div className={styles.fileIconBadge}>PDF</div>
-                    <span className={styles.pdfItemName}>{pdf.name}</span>
+                    <div className={styles.fileIconBadge}>{(pdf.extension || ".pdf").slice(1).toUpperCase()}</div>
+                    <button type="button" className={styles.pdfItemName} title={pdf.name}
+                      aria-pressed={selectedPdfId === pdf.id}>{pdf.name}</button>
+                    <span className={styles.pdfState} data-active={pdf.active} data-error={pdf.status === "error"}>
+                      {pdf.active ? "En uso" : pdfStatus[pdf.status]}
+                    </span>
                     <button
                       className={styles.removeFile}
                       disabled={deletingPdfId === pdf.id}
+                      aria-label={'Eliminar ' + pdf.name}
                       onClick={e => { e.stopPropagation(); handleDeletePdf(pdf.id); }}
                     >
                       {deletingPdfId === pdf.id ? '…' : '✕'}
@@ -246,19 +295,30 @@ export default function Settings() {
               </div>
             )}
 
+            <p className={styles.pdfState} aria-live="polite">
+              {activePdfs.length ? 'En uso · ' + activePdfs.map(p => p.name).join(', ') : 'El asistente aún no tiene un documento publicado.'}
+            </p>
+            {replacingPdf && <p>La nueva versión sustituirá a {replacingPdf.name} cuando termine de procesarse.</p>}
+            {selectedPdf && !pendingFile && <button className={styles.uploadBtn} disabled={uploading} onClick={() => { setReplacingPdf(selectedPdf); inputRef.current?.click(); }}>Subir nueva versión</button>}
+            {selectedPdf && !pendingFile && <a href={previewUrl || '#'} download={selectedPdf.name}>Descargar {selectedPdf.name}</a>}
+            {selectedPdf && !pendingFile && (
+              <PdfReview key={selectedPdf.id} pdf={selectedPdf} businessId={session.id}
+                restaurant={isRestaurant} onChange={refreshPdfs} />
+            )}
+
             {/* Drop zone para añadir otro PDF */}
             <div
               className={`${styles.dropZone} ${dragging ? styles.dropZoneActive : ''} ${pendingFile ? styles.dropZoneHasFile : ''}`}
               onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
               onDragLeave={() => setDragging(false)}
               onDrop={onDrop}
-              onClick={() => !pendingFile && inputRef.current?.click()}
+              onClick={() => { if (!pendingFile && !uploading) { setReplacingPdf(null); inputRef.current?.click(); } }}
             >
               {pendingFile ? (
                 <div className={styles.fileCard}>
-                  <div className={styles.fileIconBadge}>PDF</div>
+                  <div className={styles.fileIconBadge}>DOC</div>
                   <div className={styles.fileMeta}>
-                    <span className={styles.fileName}>{pendingFile.name}</span>
+                    <span className={styles.fileName}>{pendingFiles.map(f => f.name).join(', ')}</span>
                     <span className={styles.fileSize}>{formatSize(pendingFile.size)}</span>
                   </div>
                   <button
@@ -275,7 +335,7 @@ export default function Settings() {
                       <line x1="12" y1="3" x2="12" y2="15" />
                     </svg>
                   </div>
-                  <p className={styles.dropText}>Añadir PDF</p>
+                  <p className={styles.dropText}>Añadir documentos</p>
                   <p className={styles.dropHint}>Arrastra aquí o haz clic para seleccionar</p>
                 </>
               )}
@@ -284,7 +344,9 @@ export default function Settings() {
             <input
               ref={inputRef}
               type="file"
-              accept=".pdf"
+              accept=".pdf,.docx,.txt,.md"
+              multiple
+              disabled={uploading}
               className={styles.input}
               onChange={onFileChange}
             />
@@ -294,9 +356,10 @@ export default function Settings() {
               onClick={handleUpload}
               disabled={!pendingFile || uploading}
             >
-              {uploading ? 'Procesando…' : 'Subir PDF'}
+              {uploading ? 'Subiendo…' : 'Subir documentos (' + pendingFiles.length + ')'}
             </button>
             {uploadError && <p className={styles.uploadErrorMsg}>{uploadError}</p>}
+            {progressFailed && processing && <p className={styles.uploadErrorMsg}>No se pudo consultar el progreso. Reintentando…</p>}
 
             {/* IA toggle */}
             <div className={styles.divider} />
@@ -461,7 +524,7 @@ export default function Settings() {
                 style={{ flex: 1 }}
                 value={newWorkerSpecialty}
                 onChange={e => setNewWorkerSpecialty(e.target.value)}
-                placeholder={isClinica ? 'Especialización (ej: Fisioterapeuta…)' : 'Especialización (ej: Chapista…)'}
+                placeholder={isRestaurant ? 'Función (ej. cocina)' : isClinica ? 'Especialización (ej: Fisioterapeuta…)' : 'Especialización (ej: Chapista…)'}
               />
             </div>
             <button
@@ -483,57 +546,8 @@ export default function Settings() {
           </div>
         </div>
 
-        {/* ── WHATSAPP CONFIG ── */}
-        <div className={styles.whatsappPanel}>
-          <div className={styles.panelHeader}>
-            <span className={styles.panelTitle}>Conexión WhatsApp</span>
-            {wpHasToken && <span className={styles.pageCount}>Conectado</span>}
-          </div>
-
-          <div className={styles.whatsappGuide}>
-            <p className={styles.guideTitle}>¿Cómo obtener tus credenciales?</p>
-            <ol className={styles.guideSteps}>
-              <li>Ve a <strong>developers.facebook.com</strong> e inicia sesión con tu cuenta de Meta/Facebook</li>
-              <li>Crea una nueva app → tipo <strong>Business</strong></li>
-              <li>Añade el producto <strong>WhatsApp</strong> a tu app</li>
-              <li>En <em>WhatsApp → Configuración de la API</em> encontrarás el <strong>Phone Number ID</strong> y podrás generar el <strong>Access Token</strong></li>
-              <li>Inventa un <strong>Verify Token</strong> (cualquier texto, ej: <code>mi-token-secreto-123</code>)</li>
-              <li>Configura el webhook en Meta con la URL: <code>{`https://atomic-assistance.es/api/webhook/${session?.id}`}</code></li>
-              <li>Pega aquí tus credenciales y guarda</li>
-            </ol>
-          </div>
-
-          <div className={styles.whatsappForm}>
-            <div className={styles.formGroup}>
-              <label className={styles.formLabel}>Phone Number ID</label>
-              <input className={styles.formInput} type="text" placeholder="123456789012345" value={wpPhoneNumberId} onChange={e => { setWpPhoneNumberId(e.target.value); setWpSaved(false); }} />
-            </div>
-            <div className={styles.formGroup}>
-              <label className={styles.formLabel}>Access Token</label>
-              <input className={styles.formInput} type="password" placeholder={wpHasToken ? '••••••••••••••••' : 'EAAxxxxx...'} value={wpToken} onChange={e => { setWpToken(e.target.value); setWpSaved(false); }} />
-            </div>
-            <div className={styles.formGroup}>
-              <label className={styles.formLabel}>Verify Token</label>
-              <input className={styles.formInput} type="text" placeholder="mi-token-secreto-123" value={wpVerifyToken} onChange={e => { setWpVerifyToken(e.target.value); setWpSaved(false); }} />
-            </div>
-            <div className={styles.formGroup}>
-              <label className={styles.formLabel}>URL del Webhook (cópiala en Meta)</label>
-              <div className={styles.webhookUrl}><code>{`https://atomic-assistance.es/api/webhook/${session?.id}`}</code></div>
-            </div>
-            <button
-              className={`${styles.uploadBtn} ${wpSaved ? styles.uploadBtnSuccess : ''}`}
-              disabled={wpSaving || wpSaved}
-              onClick={async () => {
-                setWpSaving(true);
-                const ok = await saveConfig(session.id, wpPhoneNumberId, wpToken, wpVerifyToken);
-                setWpSaving(false);
-                if (ok) { setWpSaved(true); setWpHasToken(true); setWpToken(''); }
-              }}
-            >
-              {wpSaving ? 'Guardando…' : wpSaved ? '✓ Guardado' : 'Guardar credenciales'}
-            </button>
-          </div>
-        </div>
+        <CalendarSettings />
+        <WhatsappSettings businessId={session.id} />
 
       </section>
 

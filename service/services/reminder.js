@@ -1,81 +1,71 @@
-const axios = require('axios');
+const whatsapp = require('./whatsapp');
 const Appointment = require('../models/appointment');
 const User = require('../models/user');
+const Delivery = require('../models/reminderDelivery');
+const Record = require('../models/record');
+const { localDate, localParts } = require('./appointments');
+const { zone } = require('./calendar');
 
-const DAY_ES = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
-
-// Normaliza teléfonos españoles al formato que espera WhatsApp (ej: "34612345678")
-function normalizePhone(phone) {
-  if (!phone) return null;
-  let n = phone.replace(/[\s\-\.\(\)]/g, '');
-  if (n.startsWith('+')) n = n.slice(1);
-  if (/^[6-9]\d{8}$/.test(n)) n = '34' + n; // número ES sin prefijo
-  return n;
+function reminderDueAt(date, timeZone) {
+  const p = localParts(new Date(date), timeZone);
+  const previous = new Date(p.year + '-' + p.month + '-' + p.day + 'T12:00:00Z');
+  previous.setUTCDate(previous.getUTCDate() - 1);
+  try { return localDate(previous.toISOString().slice(0, 10), p.hour + ':' + p.minute, timeZone); }
+  catch { return localDate(previous.toISOString().slice(0, 10), '09:00', timeZone); }
 }
-
-function buildMessage(appt) {
-  const d = new Date(appt.date);
-  const time = `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
-  const day = DAY_ES[d.getDay()];
-  const worker = appt.workerName ? ` con ${appt.workerName}` : '';
-  return (
-    `Hola ${appt.clientName}! 👋 Te recordamos que mañana ${day} tienes una cita${worker} en el taller a las ${time} para: *${appt.service}*.\n\n` +
-    `Si necesitas cancelar o cambiar la hora, responde a este mensaje. ¡Hasta mañana! 🔧`
-  );
+function buildMessage(appt, user) {
+  const when = new Date(appt.date).toLocaleString('es-ES', { timeZone: zone(user), dateStyle: 'full', timeStyle: 'short' });
+  return 'Hola ' + appt.clientName + '. Te recordamos tu cita en ' + (user.businessName || 'el taller') + ' el ' + when + ' para ' + appt.service + '. Si necesitas cambiarla o cancelarla, responde a este mensaje.';
 }
-
-async function sendReminders() {
+let running = false;
+async function sendReminders(io) {
+  if (running) return;
+  running = true;
   try {
     const now = new Date();
-    // Ventana: citas entre 23h y 25h desde ahora (margen de 2h para tolerar reinicios del servidor)
-    const from = new Date(now.getTime() + 23 * 60 * 60 * 1000);
-    const to   = new Date(now.getTime() + 25 * 60 * 60 * 1000);
-
-    const upcoming = await Appointment.find({
-      date: { $gte: from, $lte: to },
-      status: { $ne: 'cancelled' },
-      reminderSent: { $ne: true },
-      clientPhone: { $exists: true, $ne: '' },
-    });
-
-    if (upcoming.length === 0) return;
-    console.log(`[Recordatorios] ${upcoming.length} cita(s) en las próximas 24h.`);
-
-    // Agrupar por userId para cargar cada negocio solo una vez
-    const userCache = {};
-    const getUser = async (userId) => {
-      if (!userCache[userId]) userCache[userId] = await User.findOne({ id: userId });
-      return userCache[userId];
-    };
-
+    const upcoming = await Appointment.find({ status: 'confirmed', date: { $gt: now, $lte: new Date(+now + 49 * 3600000) }, reminderSent: { $ne: true }, clientPhone: { $exists: true, $ne: '' } });
+    const users = new Map();
     for (const appt of upcoming) {
       try {
-        const user = await getUser(appt.userId);
-        if (!user?.whatsappToken || !user?.whatsappPhoneNumberId) continue;
-
-        const phone = normalizePhone(appt.clientPhone);
-        if (!phone) continue;
-
-        await axios.post(
-          `https://graph.facebook.com/v19.0/${user.whatsappPhoneNumberId}/messages`,
-          {
-            messaging_product: 'whatsapp',
-            to: phone,
-            type: 'text',
-            text: { body: buildMessage(appt) },
-          },
-          { headers: { Authorization: `Bearer ${user.whatsappToken}`, 'Content-Type': 'application/json' } }
-        );
-
-        await Appointment.findByIdAndUpdate(appt._id, { reminderSent: true });
-        console.log(`[Recordatorio enviado] ${appt.clientName} — ${appt.date}`);
-      } catch (err) {
-        console.error(`[Recordatorio fallido] ${appt._id}:`, err.message);
-      }
+        if (!users.has(appt.userId)) users.set(appt.userId, await User.findOne({ accountStatus: { $nin: ['suspended', 'deleted'] }, id: appt.userId }));
+        const user = users.get(appt.userId);
+        if (!user || !whatsapp.canSend(user)) continue;
+        const due = reminderDueAt(appt.date, zone(user));
+        if (due > now) continue;
+        const key = JSON.stringify([String(appt._id), +new Date(appt.date), appt.clientPhone]);
+        const prior = await Delivery.findById(key);
+        if (prior) {
+          if (prior.status === 'sent') await Appointment.updateOne({ _id: appt._id, date: appt.date, clientPhone: appt.clientPhone }, { $set: { reminderSent: true, reminderState: 'sent', reminderSentAt: prior.sentAt } });
+          else if (Date.now() - new Date(prior.createdAt) > 120000) {
+            await Delivery.updateOne({ _id: key, status: 'sending' }, { $set: { status: 'uncertain' } });
+            await Appointment.updateOne({ _id: appt._id, date: appt.date, clientPhone: appt.clientPhone }, { $set: { reminderState: 'uncertain' } });
+          }
+          continue;
+        }
+        const claimed = await Appointment.findOneAndUpdate({ _id: appt._id, status: 'confirmed', updatedAt: appt.updatedAt, reminderSent: { $ne: true } }, { $set: { reminderState: 'sending', reminderAttemptAt: now, reminderDueAt: due } }, { returnDocument: 'after' });
+        if (!claimed) continue;
+        try { await Delivery.create({ _id: key, userId: user.id, appointmentId: String(appt._id), date: appt.date, phone: appt.clientPhone, status: 'sending' }); }
+        catch (error) { if (error.code === 11000) continue; throw error; }
+        try {
+          let phone = String(appt.clientPhone).replace(/[+\s().-]/g, '');
+          if ((user.calendar?.country || 'ES') === 'ES' && /^[6-9]\d{8}$/.test(phone)) phone = '34' + phone;
+          const text = buildMessage(appt, user);
+          const providerId = await whatsapp.sendWhatsAppMessage(user, phone, text, { notification: true });
+          const sentAt = new Date();
+          await Delivery.updateOne({ _id: key }, { $set: { status: 'sent', sentAt, providerId } });
+          await Appointment.updateOne({ _id: appt._id, date: appt.date, clientPhone: appt.clientPhone }, { $set: { reminderSent: true, reminderState: 'sent', reminderSentAt: sentAt, reminderProviderId: providerId } });
+          await Record.updateOne({ clientId: user.id, userId: phone }, { $set: { updateDate: sentAt }, $push: { messages: { from: 'assistant', text, providerId } } }, { upsert: true }).catch(() => console.error('No se pudo guardar el recordatorio en el historial'));
+          io?.to(user.id).emit('record_changed', { contactId: phone });
+        } catch {
+          // Un timeout puede ocurrir después de aceptar el envío. No reenviar a ciegas.
+          await Delivery.updateOne({ _id: key, status: 'sending' }, { $set: { status: 'uncertain' } });
+          await Appointment.updateOne({ _id: appt._id, date: appt.date, clientPhone: appt.clientPhone }, { $set: { reminderState: 'uncertain' } });
+        }
+        io?.to(user.id).emit('dashboard_changed');
+        io?.to(user.id).emit('appointment_created');
+      } catch (error) { console.error('Recordatorio pendiente de revisión', String(appt._id), error.name); }
     }
-  } catch (err) {
-    console.error('[Recordatorios] Error general:', err.message);
-  }
+  } catch (error) { console.error('No se pudieron consultar los recordatorios', error.name); }
+  finally { running = false; }
 }
-
-module.exports = { sendReminders };
+module.exports = { sendReminders, reminderDueAt, buildMessage };

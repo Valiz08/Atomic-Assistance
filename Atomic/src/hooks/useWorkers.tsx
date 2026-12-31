@@ -4,7 +4,6 @@ export interface Worker {
   specialty?: string;
 }
 
-export const useWorkers = () => {
   const getWorkers = async (userId: string): Promise<Worker[]> => {
     try {
       const res = await fetch(`/api/workers/${userId}`);
@@ -14,6 +13,7 @@ export const useWorkers = () => {
     }
   };
 
+export const useWorkers = () => {
   const addWorker = async (userId: string, name: string, specialty?: string): Promise<Worker | null> => {
     try {
       const res = await fetch(`/api/workers/${userId}`, {

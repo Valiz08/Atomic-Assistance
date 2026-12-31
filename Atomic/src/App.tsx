@@ -1,24 +1,26 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
+import { lazy, Suspense } from 'react'
 import Landing from './pages/landing.tsx'
-import Login from './pages/login/login.tsx'
-import Dashboard from './pages/dashboard/dashboard.tsx'
+const Login = lazy(() => import('./pages/login/login.tsx'))
+const Dashboard = lazy(() => import('./pages/dashboard/dashboard.tsx'))
 import ProtectedRoute from './components/protectedRoute.tsx'
 import { AuthProvider } from './hooks/useAuth.tsx'
-import Settings from './pages/settings/settings.tsx'
-import Chat from './pages/chat/chat.tsx'
-import CalendarPage from './pages/calendar/Calendar.tsx'
-import AdminPage from './pages/admin/admin.tsx'
-
-import { pdfjs } from 'react-pdf';
-
-pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
+const Settings = lazy(() => import('./pages/settings/settings.tsx'))
+const Chat = lazy(() => import('./pages/chat/chat.tsx'))
+const CalendarPage = lazy(() => import('./pages/calendar/Calendar.tsx'))
+const AdminPage = lazy(() => import('./pages/admin/admin.tsx'))
+const Notifications = lazy(() => import('./pages/notifications/notifications.tsx'))
+import Seo from './components/seo'
 
 const App = () => {
   return (
     <AuthProvider>
+        <Seo />
+        <Suspense fallback={<p role="status">Cargando…</p>}>
         <Routes>
           <Route path="/" element={<Landing />} />
           <Route path="/login" element={<Login />} />
+          <Route path="/notifications" element={<ProtectedRoute><Notifications /></ProtectedRoute>} />
           <Route
             path="/dashboard"
             element={
@@ -61,6 +63,7 @@ const App = () => {
           />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        </Suspense>
       </AuthProvider>
   )
 }

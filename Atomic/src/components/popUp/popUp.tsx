@@ -24,12 +24,11 @@ export default function Base() {
         const form = e.currentTarget;
         const input = form.elements.namedItem("mensaje") as HTMLInputElement;
         const value = input.value.trim();
-        if (value) {
+        if (value && session) {
             setMessages(prev => [...prev, { from: "user", text: value }]);
             input.value = "";
             // Llama al backend
             try {
-                console.log(session.id)
                 const data = await ask(value, session.id);
                 setMessages(prev => [...prev, { from: "bot", text: data }]);
             } catch (err) {

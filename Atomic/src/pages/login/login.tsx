@@ -1,34 +1,60 @@
-import { useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useUser } from '../../hooks/useUser';
-import { useAuth } from '../../hooks/useAuth';
 import styles from './login.module.css';
 
 const Login = () => {
     const { login } = useUser();
-    const { setAuthenticated } = useAuth();
+    const [params] = useSearchParams();
+    const clientId = params.get('cliente') || undefined;
+    const [brand, setBrand] = useState<{businessName: string; logo: string} | null>(null);
+    const [brandError, setBrandError] = useState(false);
+    useEffect(() => {
+      setBrand(null); setBrandError(false);
+      if (!clientId) return;
+      const controller = new AbortController();
+      fetch('/api/branding/' + encodeURIComponent(clientId), { signal: controller.signal }).then(async r => {
+        if (!r.ok) throw new Error();
+        setBrand(await r.json());
+      }).catch(() => { if (!controller.signal.aborted) setBrandError(true); });
+      return () => controller.abort();
+    }, [clientId]);
     const [showPassword, setShowPassword] = useState(false);
     const [password, setPassword] = useState('');
     const [username, setUsername] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
     const navigate = useNavigate();
 
     const handlerAuth = async (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
+        if (busy) return;
+        setBusy(true);
+        setError('');
         try {
-            const mssg = await login(username, password);
+            const mssg = await login(username, password, clientId);
             if (mssg) {
-                setAuthenticated(true);
                 navigate(mssg === '__superroot__' ? '/admin' : '/dashboard');
+            } else {
+                setError('No se pudo iniciar sesión. Revisa tus datos e inténtalo de nuevo.');
             }
-        } catch (err) {}
+        } catch { setError('No se pudo conectar. Inténtalo de nuevo.'); }
+        finally { setBusy(false); }
     };
 
     return (
         <div className={styles.container}>
+            <aside className={styles.intro}>
+                <Link to="/" className={styles.brand}>Atomic <span>Assistance</span></Link>
+                <div><p>El día a día de tu taller, conectado.</p><h2>Todo en su sitio.<br />También tu tiempo.</h2><p>Gestiona las conversaciones, revisa la agenda y mantén a tu equipo al día desde un mismo espacio.</p></div>
+                <span className={styles.introFooter}>Conversaciones · Agenda · Equipo</span>
+            </aside>
             <form className={styles.form} onSubmit={handlerAuth}>
                 <div className={styles.formHead}>
-                    <span className={styles.logoMark}>A</span>
-                    <h1 className={styles.title}>Iniciar sesión</h1>
+                    <Link to="/" className={styles.back}>Volver a Atomic</Link>
+                    {brand?.logo && <img src={brand.logo} alt={brand.businessName} style={{ maxWidth: 160, maxHeight: 100, objectFit: 'contain' }} />}
+                    <h1 className={styles.title}>{brand?.businessName || 'Iniciar sesión'}</h1>
+                    {brandError && <p role="alert">Este acceso no está disponible. Contacta con Atomic.</p>}
                     <p className={styles.subtitle}>Accede a tu panel de Atomic Assistance</p>
                 </div>
 
@@ -40,6 +66,7 @@ const Login = () => {
                         type="text"
                         placeholder="Tu nombre de usuario"
                         autoComplete="username"
+                        required
                         value={username}
                         onChange={e => setUsername(e.target.value)}
                     />
@@ -54,6 +81,7 @@ const Login = () => {
                             type={showPassword ? 'text' : 'password'}
                             placeholder="••••••••"
                             autoComplete="current-password"
+                            required
                             value={password}
                             onChange={e => setPassword(e.target.value)}
                         />
@@ -61,7 +89,7 @@ const Login = () => {
                             type="button"
                             className={styles.eyeBtn}
                             onClick={() => setShowPassword(v => !v)}
-                            tabIndex={-1}
+                            aria-pressed={showPassword}
                             aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
                         >
                             {showPassword ? (
@@ -80,7 +108,8 @@ const Login = () => {
                     </div>
                 </div>
 
-                <button type="submit" className={styles.submitBtn}>Entrar</button>
+                {error && <p role="alert" className={styles.error}>{error}</p>}
+                <button type="submit" className={styles.submitBtn} disabled={busy || !!(clientId && !brand)}>{busy ? 'Accediendo…' : 'Entrar en mi panel'}</button>
             </form>
         </div>
     );

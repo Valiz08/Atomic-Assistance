@@ -1,0 +1,52 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const express = require('express');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { headers, protectApi, rateLimit, publicOrigin } = require('../services/httpSecurity');
+const { installSite } = require('../services/site');
+
+test('Cabeceras, origen, límites y SEO público/privado', async t => {
+  const previous = process.env.PUBLIC_BASE_URL;
+  process.env.PUBLIC_BASE_URL = 'https://atomic.example';
+  t.after(() => { if (previous === undefined) delete process.env.PUBLIC_BASE_URL; else process.env.PUBLIC_BASE_URL = previous; });
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'atomic-http-'));
+  await fs.writeFile(path.join(directory, 'index.html'), '<html><head><title>Atomic</title><meta name="robots" content="index, follow"></head><body><div id="root"><main>Portada del taller</main></div></body></html>');
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(headers);
+  app.use('/api', protectApi);
+  app.post('/api/write', (req, res) => res.sendStatus(204));
+  app.post('/api/limited', rateLimit({ max: 2, windowMs: 60000 }), (req, res) => res.sendStatus(204));
+  installSite(app, directory);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const root = await fetch(base);
+  assert.equal(root.headers.get('x-powered-by'), null);
+  assert.equal(root.headers.get('x-frame-options'), 'DENY');
+  assert.equal(root.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(root.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  const html = await root.text();
+  assert.match(html, /Portada del taller/);
+  assert.match(html, /rel="canonical" href="https:\/\/atomic.example\/"/);
+  for (const route of ['/login', '/dashboard', '/chat', '/calendar', '/settings', '/admin']) {
+    const result = await fetch(base + route);
+    assert.equal(result.headers.get('x-robots-tag'), 'noindex, nofollow');
+    assert.doesNotMatch(await result.text(), /Portada del taller|rel="canonical"/);
+  }
+  assert.match(await (await fetch(base + '/robots.txt')).text(), /Sitemap: https:\/\/atomic.example\/sitemap.xml/);
+  assert.match(await (await fetch(base + '/sitemap.xml')).text(), /<loc>https:\/\/atomic.example\/<\/loc>/);
+  assert.equal((await fetch(base + '/api/write', { method: 'POST', headers: { Origin: 'https://outside.example' } })).status, 403);
+  assert.equal((await fetch(base + '/api/write', { method: 'POST', headers: { Origin: 'https://atomic.example' } })).status, 204);
+  assert.equal((await fetch(base + '/api/write', { method: 'POST', headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  for (let i = 0; i < 2; i++) assert.equal((await fetch(base + '/api/limited', { method: 'POST' })).status, 204);
+  const blocked = await fetch(base + '/api/limited', { method: 'POST' });
+  assert.equal(blocked.status, 429);
+  assert.ok(Number(blocked.headers.get('retry-after')) > 0);
+  process.env.PUBLIC_BASE_URL = 'https://atomic.example/unwanted';
+  assert.throws(publicOrigin);
+});

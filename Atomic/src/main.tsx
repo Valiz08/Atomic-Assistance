@@ -4,7 +4,7 @@ import ReactDOM from 'react-dom/client';
 import './index.css'
 
 // Aplica el tema guardado antes de que React monte para evitar flash
-const savedTheme = localStorage.getItem('atomic-theme') ?? 'dark';
+const savedTheme = localStorage.getItem('atomic-theme') ?? 'light';
 document.documentElement.setAttribute('data-theme', savedTheme);
 import App from './App.tsx'
 import store from './store/store';

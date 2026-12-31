@@ -2,26 +2,10 @@ import Header from '../../components/header/header';
 import styles from './chat.module.css';
 import { useSelector } from 'react-redux';
 import type { RootState } from '../../store/store';
-import { useEffect, useState, useRef } from 'react';
-import { useRecord } from '../../hooks/useRecord';
+import { useCallback, useEffect, useState, useRef } from 'react';
+import { useRecord, type RecordEntry as Record } from '../../hooks/useRecord';
 import { useSocket } from '../../hooks/useSocket';
-import { useUser } from '../../hooks/useUser';
-
-// record collection: from = "user" (WhatsApp client) | "assistant" (IA)
-interface RecordMessage {
-  from: 'user' | 'assistant' | 'operator';
-  text: string;
-}
-
-interface Record {
-  _id: string;
-  userId: string;
-  clientId: string;
-  clientName: string | null;
-  clientPhone: string | null;
-  messages: RecordMessage[];
-  updateDate: string;
-}
+import { getIAState } from '../../hooks/useUser';
 
 function formatDate(dateStr: string) {
   try {
@@ -33,80 +17,90 @@ function formatDate(dateStr: string) {
 
 export default function Chat() {
   const session = useSelector((state: RootState) => state.user.session);
-  const { records, setRecords, getRecords, getRecord, addMessage } = useRecord();
-  const { connected, joinRoom, onReceiveMessage } = useSocket();
-  const { toggleIA, getIAState } = useUser();
-
-  const [selectedRecord, setSelectedRecord] = useState<Record | null>(null);
-  const [messages, setMessages] = useState<RecordMessage[]>([]);
-  const [inputValue, setInputValue] = useState('');
-  const [iaActive, setIaActive] = useState(true);
+  const businessId = session?.id;
+  const { records, reload, refresh, setPause, sendReply } = useRecord(businessId);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Map<string, string>>(new Map());
+  const [notice, setNotice] = useState<{ chatId: string; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const locked = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  // Al reordenar la lista por actividad, el editor debe seguir en el contacto elegido.
+  const firstContact = records[0]?.userId;
   useEffect(() => {
-    const id = session?.id;
-    if (id) {
-      getRecords(id).then((loaded: Record[]) => {
-        if (loaded && loaded.length > 0 && !selectedRecord) loadRecord(loaded[0]);
-      });
-      joinRoom(id);
-      getIAState(id).then(r => setIaActive(r.ia));
-    }
-  }, [session?.id, connected]);
+    if (firstContact) setSelectedId(previous => previous ?? firstContact);
+  }, [firstContact]);
+  const selectedRecord = records.find(chat => chat.userId === selectedId);
+  const messages = selectedRecord?.messages || [];
+  const inputValue = selectedRecord ? drafts.get(selectedRecord.userId) || '' : '';
+  const iaActive = enabled !== false && !selectedRecord?.aiPaused;
+  const canWrite = enabled !== null && !iaActive && !busy;
 
-  // Escuchar mensajes en tiempo real vía Socket.IO
-  useEffect(() => {
-    onReceiveMessage((data: any) => {
-      const match = records.find((r: Record) => r.userId === data.from);
-      if (match) moveToTop(match);
-      if (selectedRecord && data.from === selectedRecord.userId) {
-        setMessages(prev => [...prev, { from: 'user', text: data.message }]);
-      }
-    });
-  }, [selectedRecord, records]);
+  const sync = useCallback(() => {
+    if (!businessId) return;
+    void reload();
+    getIAState(businessId).then(result => setEnabled(result.failed ? null : result.ia));
+  }, [businessId, reload]);
+
+  useSocket(sync, refresh, setEnabled);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+    messagesEndRef.current?.scrollIntoView({ behavior: 'instant', block: 'nearest' });
+  }, [selectedRecord?._id, messages.length]);
 
-  const loadRecord = async (record: Record) => {
-    setMessages([]);
-    setSelectedRecord(record);
-    const full = await getRecord(session.id, record.userId);
-    if (full && full.messages) {
-      setMessages(full.messages);
-    }
-  };
+  if (!session) return null;
 
   const handleToggleIA = async () => {
-    const result = await toggleIA(session.id);
-    if (result) setIaActive(result.ia);
-  };
-
-  const moveToTop = (record: Record) => {
-    setRecords(prev => [record, ...prev.filter(r => r._id !== record._id)]);
+    if (locked.current || busy || !selectedRecord) return;
+    const chatId = selectedRecord.userId;
+    locked.current = true;
+    setBusy(true);
+    setNotice(null);
+    try {
+      await setPause(chatId, !selectedRecord.aiPaused);
+    } catch (error) {
+      setNotice({ chatId, text: error instanceof Error ? error.message : 'No se pudo actualizar el chat.' });
+    } finally {
+      locked.current = false;
+      setBusy(false);
+    }
   };
 
   const handleSend = async () => {
-    if (!inputValue.trim() || !selectedRecord) return;
-    const text = inputValue.trim();
-    setInputValue('');
-    setMessages(prev => [...prev, { from: 'operator', text }]);
-    moveToTop(selectedRecord);
-    await addMessage(session.id, selectedRecord.userId, text);
+    if (locked.current || !canWrite || !inputValue.trim() || !selectedRecord) return;
+    const chatId = selectedRecord.userId;
+    locked.current = true;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const result = await sendReply(chatId, inputValue.trim());
+      setDrafts(old => {
+        const updated = new Map(old);
+        updated.delete(chatId);
+        return updated;
+      });
+      if (result.warning) setNotice({ chatId, text: result.warning });
+    } catch (error) {
+      setNotice({ chatId, text: error instanceof Error ? error.message : 'Error al enviar el mensaje.' });
+    } finally {
+      locked.current = false;
+      setBusy(false);
+    }
   };
 
-  // Previsualización del último mensaje en el sidebar
   const getPreview = (record: Record) => {
     if (!record.messages || record.messages.length === 0) return 'Sin mensajes';
     const last = record.messages[record.messages.length - 1];
+    if (last.deliveryFailed) return 'Error de envío: ' + last.text;
     const prefix = last.from === 'assistant' ? 'IA: ' : '';
     return prefix + (last.text.length > 40 ? last.text.slice(0, 40) + '…' : last.text);
   };
 
   // Nombre a mostrar cuando no hay clientName
   const displayName = (record: Record) =>
-    record.clientName || record.clientPhone || record.userId || 'Cliente';
+    record.userId === 'panel' ? 'Pruebas del panel' : record.clientName || record.clientPhone || record.userId || 'Cliente';
 
   return (
     <>
@@ -124,7 +118,7 @@ export default function Chat() {
               <div
                 key={record._id}
                 className={`${styles.conversationItem} ${selectedRecord?._id === record._id ? styles.active : ''}`}
-                onClick={() => loadRecord(record)}
+                onClick={() => setSelectedId(record.userId)}
               >
                 {/* Avatar inicial */}
                 <div className={styles.conversationAvatar}>
@@ -139,6 +133,9 @@ export default function Chat() {
                     <div className={styles.conversationPhone}>{record.clientPhone}</div>
                   )}
                   <div className={styles.conversationPreview}>{getPreview(record)}</div>
+                  {(record.aiPaused || record.needsAttention) && (
+                    <span className={styles.chatState}>{record.needsAttention ? 'Revisar envío' : record.humanRequested ? 'Solicita una persona' : 'Atención humana'}</span>
+                  )}
                 </div>
               </div>
             ))
@@ -162,11 +159,15 @@ export default function Chat() {
                     )}
                   </div>
                 </div>
-                <button
+                <button type="button"
                   className={`${styles.toggleIAButton} ${iaActive ? styles.toggleIAActive : styles.toggleIABlocked}`}
                   onClick={handleToggleIA}
+                  disabled={busy || enabled !== true}
+                  aria-pressed={selectedRecord.aiPaused || false}
+                  title="Solo afecta a esta conversación"
                 >
-                  {iaActive ? 'IA Activa' : 'IA Bloqueada'}
+                  {enabled === null ? 'Comprobando IA…' : enabled === false ? 'IA pausada en el negocio'
+                    : iaActive ? 'Pausar IA en este chat' : 'Reanudar IA en este chat'}
                 </button>
               </div>
 
@@ -183,6 +184,7 @@ export default function Chat() {
                         <div className={`${styles.messageBubble} ${styles[side]}`}>
                           <div className={styles.messageText}>{msg.text}</div>
                           {label && <div className={styles.messageLabel}>{label}</div>}
+                          {msg.deliveryFailed && <div className={styles.deliveryError}>WhatsApp rechazó el envío</div>}
                         </div>
                       </div>
                     );
@@ -192,15 +194,26 @@ export default function Chat() {
               </div>
 
               {/* Input */}
+              {selectedRecord.humanRequested && (
+                <p className={styles.handoff} role="status">El cliente ha solicitado atención humana. La IA está pausada en este chat.</p>
+              )}
+              {selectedRecord.needsAttention && (
+                <p className={styles.deliveryError} role="alert">Hay un envío sin confirmar. Comprueba WhatsApp antes de repetirlo.</p>
+              )}
+              {notice?.chatId === selectedRecord.userId && (
+                <p className={styles.deliveryError} role="alert">{notice.text}</p>
+              )}
+              {enabled === null && <button className={styles.sendButton} onClick={sync}>Volver a consultar el estado de la IA</button>}
               <div className={styles.inputContainer}>
                 <textarea
                   className={styles.messageInput}
                   placeholder={iaActive ? 'La IA está gestionando esta conversación…' : 'Escribe una respuesta...'}
                   value={inputValue}
-                  disabled={iaActive}
-                  onChange={(e) => setInputValue(e.target.value)}
+                  disabled={!canWrite}
+                  maxLength={4096}
+                  onChange={e => setDrafts(previous => new Map(previous).set(selectedRecord.userId, e.target.value))}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       handleSend();
                     }
@@ -209,10 +222,10 @@ export default function Chat() {
                 />
                 <button
                   className={styles.sendButton}
-                  disabled={iaActive || !inputValue.trim()}
+                  disabled={!canWrite || !inputValue.trim()}
                   onClick={handleSend}
                 >
-                  Enviar
+                  {busy ? "Espera…" : "Enviar"}
                 </button>
               </div>
             </>

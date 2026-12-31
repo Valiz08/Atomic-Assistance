@@ -1,7 +1,7 @@
 .page {
   padding: 2rem 2.5rem;
   background: var(--bg-surface);
-  min-height: calc(100vh - 54px);
+  min-height: calc(100dvh - var(--header-height));
 }
 
 /* ─── PAGE HEADER ─── */
@@ -50,7 +50,7 @@
   transition: border-color 0.15s, color 0.15s;
   font-family: inherit;
 }
-.navBtn:hover { border-color: var(--accent); color: var(--accent-hover); }
+.navBtn:hover { border-color: var(--accent); color: var(--accent-ink); }
 
 .weekLabel {
   font-size: 0.875rem;
@@ -63,7 +63,7 @@
 .todayBtn {
   background: var(--accent-subtle);
   border: 1px solid var(--border-accent);
-  color: var(--accent-hover);
+  color: var(--accent-ink);
   padding: 0 12px;
   height: 32px;
   border-radius: var(--radius-sm);
@@ -78,11 +78,18 @@
 /* ─── LEGEND ─── */
 .legend {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 1rem;
   font-size: 0.775rem;
   color: var(--text-muted);
   margin-bottom: 1rem;
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
 }
 
 .dot {
@@ -430,8 +437,8 @@
   white-space: nowrap;
   flex-shrink: 0;
 }
-.badge_confirmed { background: rgba(16,185,129,0.15); color: #10b981; border: 1px solid rgba(16,185,129,0.3); }
-.badge_pending { background: rgba(245,158,11,0.15); color: #f59e0b; border: 1px solid rgba(245,158,11,0.3); }
+.badge_confirmed { background: rgba(16,185,129,0.15); color: var(--green); border: 1px solid rgba(16,185,129,0.3); }
+.badge_pending { background: rgba(245,158,11,0.15); color: var(--amber); border: 1px solid rgba(245,158,11,0.3); }
 .badge_cancelled { background: rgba(239,68,68,0.1); color: #ef4444; border: 1px solid rgba(239,68,68,0.3); }
 
 .sourceBadge {
@@ -489,12 +496,12 @@
   cursor: pointer;
   transition: border-color 0.15s, color 0.15s;
 }
-.btnSecondary:hover { border-color: var(--accent); color: var(--accent-hover); }
+.btnSecondary:hover { border-color: var(--accent); color: var(--accent-ink); }
 
 .btnSuccess {
   background: rgba(16,185,129,0.12);
   border: 1px solid rgba(16,185,129,0.4);
-  color: #10b981;
+  color: var(--green);
   border-radius: var(--radius-sm);
   padding: 0.55rem 1.2rem;
   font-size: 0.875rem;
@@ -503,12 +510,12 @@
   cursor: pointer;
   transition: background 0.15s, color 0.15s;
 }
-.btnSuccess:hover { background: #10b981; color: white; border-color: #10b981; }
+.btnSuccess:hover { background: #10b981; color: white; border-color: var(--green); }
 
 .btnWarning {
   background: rgba(245,158,11,0.12);
   border: 1px solid rgba(245,158,11,0.4);
-  color: #f59e0b;
+  color: var(--amber);
   border-radius: var(--radius-sm);
   padding: 0.55rem 1.2rem;
   font-size: 0.875rem;
@@ -517,7 +524,7 @@
   cursor: pointer;
   transition: background 0.15s, color 0.15s;
 }
-.btnWarning:hover { background: #f59e0b; color: white; border-color: #f59e0b; }
+.btnWarning:hover { background: #f59e0b; color: white; border-color: var(--amber); }
 
 .btnDanger {
   background: rgba(239,68,68,0.08);
@@ -546,3 +553,14 @@
   .weekLabel { min-width: unset; }
   .formRow { grid-template-columns: 1fr; }
 }
+
+.requests { margin: 1.25rem 0; color: var(--text-primary); }
+.requestList { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: .75rem; }
+.requestCard { display: flex; flex-direction: column; gap: .5rem; padding: 1rem; text-align: left; background: var(--bg-raised); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-sm); font: inherit; cursor: pointer; }
+.requestCard:hover, .requestCard:focus-visible { border-color: var(--accent); }
+/* Agenda uses the same workspace scale as conversations and settings. */
+.page { max-width:1600px; margin:auto; padding:40px clamp(20px,4vw,64px); background:var(--bg-base); }
+.pageTitle { font-size:30px; font-weight:600; letter-spacing:-1px; }
+.pageSubtitle { font-size:15px; color:var(--text-secondary); }
+.navBtn,.todayBtn { min-width:44px; height:44px; }
+@media(max-width:680px) { .page { padding:28px 16px; } .weekNav { flex-wrap:wrap; } .weekLabel { min-width:0; } }

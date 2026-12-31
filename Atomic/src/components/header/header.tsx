@@ -5,8 +5,10 @@ import { useAuth } from '../../hooks/useAuth';
 import { useTheme } from '../../hooks/useTheme';
 import type { RootState } from '../../store/store';
 import styles from './header.module.css';
+import { useNotifications } from '../../hooks/useNotifications';
 
 export default function Header() {
+  const notices = useNotifications();
   const session = useSelector((s: RootState) => s.user.session) as any;
   const { logout } = useAuth();
   const { theme, toggle } = useTheme();
@@ -24,8 +26,8 @@ export default function Header() {
     return () => document.removeEventListener('mousedown', handler);
   }, []);
 
-  const handleLogout = () => {
-    logout();
+  const handleLogout = async () => {
+    await logout();
     navigate('/');
     setMenuOpen(false);
   };
@@ -38,17 +40,18 @@ export default function Header() {
     <header className={styles.header}>
       <a href="/dashboard" className={styles.logo}>
         <span className={styles.logoMark}>A</span>
-        <span className={styles.logoText}>Atomic</span>
+        <span className={styles.logoText}>{session?.businessName || 'Atomic'}</span>
       </a>
 
-      <nav className={styles.nav}>
-        <NavLink to="/dashboard" className={({ isActive }) => `${styles.navLink} ${isActive ? styles.navLinkActive : ''}`}>Dashboard</NavLink>
-        <NavLink to="/chat"      className={({ isActive }) => `${styles.navLink} ${isActive ? styles.navLinkActive : ''}`}>Chat</NavLink>
+      <nav className={styles.nav} aria-label="Navegación principal">
+        {notices.enabled && <NavLink to="/notifications" className={({ isActive }) => `${styles.navLink} ${isActive ? styles.navLinkActive : ''}`}>Notificaciones {notices.unread > 0 && <span className={styles.notificationBadge} aria-label={`${notices.unread} sin leer`}>{notices.unread > 99 ? '99+' : notices.unread}</span>}</NavLink>}
+        <NavLink to="/dashboard" className={({ isActive }) => `${styles.navLink} ${isActive ? styles.navLinkActive : ''}`}>Resumen</NavLink>
+        <NavLink to="/chat"      className={({ isActive }) => `${styles.navLink} ${isActive ? styles.navLinkActive : ''}`}>Conversaciones</NavLink>
         <NavLink to="/calendar"  className={({ isActive }) => `${styles.navLink} ${isActive ? styles.navLinkActive : ''}`}>Agenda</NavLink>
         <NavLink to="/settings"  className={({ isActive }) => `${styles.navLink} ${isActive ? styles.navLinkActive : ''}`}>Ajustes</NavLink>
       </nav>
 
-      <div className={styles.right} ref={menuRef}>
+      <div className={styles.right} ref={menuRef} onKeyDown={e => { if (e.key === 'Escape' && menuOpen) { setMenuOpen(false); menuRef.current?.querySelector<HTMLButtonElement>('[aria-controls="account-options"]')?.focus(); } }}>
         <button className={styles.themeBtn} onClick={toggle} title={theme === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}>
           {theme === 'dark' ? (
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -65,7 +68,7 @@ export default function Header() {
           )}
         </button>
 
-        <button className={styles.avatarBtn} onClick={() => setMenuOpen(o => !o)}>
+        <button className={styles.avatarBtn} aria-label="Opciones de cuenta" aria-expanded={menuOpen} aria-controls="account-options" onClick={() => setMenuOpen(o => !o)}>
           <span className={styles.avatar}>{initials}</span>
           <svg className={`${styles.chevron} ${menuOpen ? styles.chevronOpen : ''}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
             <polyline points="6 9 12 15 18 9"/>
@@ -73,7 +76,7 @@ export default function Header() {
         </button>
 
         {menuOpen && (
-          <div className={styles.dropdown}>
+          <div id="account-options" className={styles.dropdown} onKeyDown={e => { if (e.key === 'Escape') { setMenuOpen(false); menuRef.current?.querySelector<HTMLButtonElement>('[aria-controls="account-options"]')?.focus(); } }}>
             <div className={styles.dropdownHeader}>
               <span className={styles.dropdownName}>{session?.username || 'Usuario'}</span>
               {session?.businessName && <span className={styles.dropdownBusiness}>{session.businessName}</span>}

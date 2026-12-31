@@ -1,47 +1,42 @@
 import { useDispatch } from 'react-redux';
-import type { commonResponse } from "../services/interfaces/responses.interfaces";
 import type { AuthTypes } from "../services/interfaces/auth.interfaces";
 import { auth } from '../store/slices/app.slice';
 
 export interface PdfEntry {
     id: string;
     name: string;
+    extension?: string;
     uploadedAt?: string;
+    status: 'processing' | 'ready' | 'error' | 'legacy';
+    active: boolean;
+    error?: string;
+    products: { name: string; ingredients: string; priceCents: number }[];
+}
+
+export const getIAState = async (userId: string) => {
+    try {
+        const response = await fetch(`/api/user/${userId}`);
+        if (!response.ok) throw new Error('Failed to get user state');
+        return await response.json() as { ia: boolean; pdfs: PdfEntry[]; failed?: boolean };
+    } catch (error) {
+        console.error('Get user state error:', error);
+        return { ia: false, pdfs: [], failed: true };
+    }
 }
 
 export const useUser = () => {
     const dispatch = useDispatch()
 
-    const getIAState = async (userId: string) => {
-        try {
-            const response = await fetch(`/api/user/${userId}`);
-            if (!response.ok) throw new Error('Failed to get user state');
-            return await response.json() as { ia: boolean; pdfs: PdfEntry[] };
-        } catch (error) {
-            console.error('Get user state error:', error);
-            return { ia: true, pdfs: [] };
-        }
-    }
-
-    const login = async (username: string, password: string) => {
+    const login = async (username: string, password: string, clientId?: string) => {
         try {
             const response = await fetch("/api/login", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ username, password }),
+                body: JSON.stringify({ username, password, clientId }),
             });
             if (!response.ok) throw new Error("Login failed");
-            const data: commonResponse<any> = await response.json();
-            const aux = {
-                id: data.userId,
-                username: username,
-                password: password,
-                role: data.role || 'user',
-                businessType: data.businessType || 'taller',
-                businessName: data.businessName || '',
-            } as AuthTypes.login;
-            dispatch(auth(aux));
-            localStorage.setItem('session', JSON.stringify({ ...aux, loginTime: Date.now() }));
+            const data: AuthTypes.login & { message: string } = await response.json();
+            dispatch(auth(data));
             return data.role === 'superroot' ? '__superroot__' : data.message;
         } catch (error) {
             console.error("Login error:", error);
@@ -64,17 +59,19 @@ export const useUser = () => {
         }
     }
 
-    const uploadFile = async (userId: string, file: File) => {
+    const uploadFile = async (userId: string, file: File, replacesId?: string) => {
         const formData = new FormData();
         formData.append("archivo", file);
+        if (replacesId) formData.append("replacesId", replacesId);
         formData.append("userId", userId);
         try {
             const response = await fetch("/api/uploadFile", {
                 method: "POST",
                 body: formData,
             });
-            const data: commonResponse<any> = await response.json();
-            if (!response.ok) throw new Error(data.message || "Upload failed");
+            if (response.status === 413) throw new Error('El documento supera el límite de 15 MB.');
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.message || "No se pudo subir el documento.");
             return { ok: true, message: data.message, pdfId: data.pdfId as string, name: data.name as string };
         } catch (error: any) {
             console.error("Upload error:", error);

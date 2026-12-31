@@ -1,19 +1,8 @@
 const User = require('../models/user');
-const Record = require('../models/record');
-const Conversation = require('../models/conversation');
-const axios = require('axios');
-
-const DAY_ES = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
-const MONTH_ES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
-const DEFAULT_HOURS = [
-  { day: 1, enabled: true, open: 8, close: 19 },
-  { day: 2, enabled: true, open: 8, close: 19 },
-  { day: 3, enabled: true, open: 8, close: 19 },
-  { day: 4, enabled: true, open: 8, close: 19 },
-  { day: 5, enabled: true, open: 8, close: 19 },
-  { day: 6, enabled: true, open: 8, close: 14 },
-  { day: 0, enabled: false, open: 8, close: 14 },
-];
+const inbox = require('../services/whatsappInbox');
+const web = require('../services/whatsappWeb');
+const { providerFor, graphVersion, checkMeta } = require('../services/whatsapp');
+const { createHmac, timingSafeEqual } = require('node:crypto');
 
 // GET /api/webhook/:userId — verificación de Meta
 exports.verifyWebhook = async (req, res) => {
@@ -23,9 +12,9 @@ exports.verifyWebhook = async (req, res) => {
   const challenge = req.query['hub.challenge'];
 
   try {
-    const user = await User.findOne({ id: userId });
+    const user = await User.findOne({ accountStatus: { $nin: ['suspended', 'deleted'] }, id: userId });
     if (!user) return res.sendStatus(404);
-    if (mode === 'subscribe' && token === user.whatsappVerifyToken) {
+    if (mode === 'subscribe' && token && token === user.whatsappVerifyToken) {
       return res.status(200).send(challenge);
     }
     res.sendStatus(403);
@@ -37,290 +26,139 @@ exports.verifyWebhook = async (req, res) => {
 // POST /api/webhook/:userId — recibe mensajes de WhatsApp
 exports.receiveMessage = async (req, res) => {
   const { userId } = req.params;
+  const secret = process.env.META_APP_SECRET;
+  const signature = req.get('x-hub-signature-256');
+  if (!secret) return res.sendStatus(503);
+  if (!req.rawBody || !/^sha256=[a-f0-9]{64}$/.test(signature)) return res.sendStatus(403);
+  const expected = createHmac('sha256', secret).update(req.rawBody).digest();
+  if (!timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))) return res.sendStatus(403);
+
+  const user = await User.findOne({ accountStatus: { $nin: ['suspended', 'deleted'] }, id: userId });
+  if (!user?.whatsappToken || !user.whatsappPhoneNumberId || providerFor(user) !== 'meta') return res.sendStatus(403);
+  const entries = req.body?.entry;
+  if (!Array.isArray(entries) || !entries.length) return res.sendStatus(400);
+  if (entries.some(entry => !Array.isArray(entry?.changes))) return res.sendStatus(400);
+  const changes = entries.flatMap(entry => entry.changes);
+  if (!changes.length) return res.sendStatus(400);
+  for (const change of changes) {
+    const phoneNumberId = change?.value?.metadata?.phone_number_id;
+    if (typeof phoneNumberId !== 'string' || !phoneNumberId) return res.sendStatus(400);
+    if (phoneNumberId !== user.whatsappPhoneNumberId) return res.sendStatus(403);
+    const { messages = [], statuses = [] } = change.value;
+    if (!Array.isArray(messages) || !Array.isArray(statuses)) return res.sendStatus(400);
+    if (messages.some(message => message?.type === 'text' && (typeof message.id !== 'string' || !message.id))) {
+      return res.status(400).json({ message: 'Falta el identificador de un mensaje.' });
+    }
+  }
+  const events = inbox.collectEvents(user, req.body);
+  const io = req.app.get('io');
+  await inbox.enqueue(events);
+  await inbox.reportFailures(userId, changes, io);
   res.sendStatus(200);
-
-  try {
-    const entry = req.body?.entry?.[0];
-    const change = entry?.changes?.[0];
-    const message = change?.value?.messages?.[0];
-    const contactMeta = change?.value?.contacts?.[0];
-    if (!message || message.type !== 'text') return;
-
-    const from = message.from;
-    const text = message.text.body;
-    const contactName = contactMeta?.profile?.name || from;
-
-    const user = await User.findOne({ id: userId });
-    if (!user?.whatsappToken || !user?.whatsappPhoneNumberId) return;
-
-    // Crear o actualizar contacto
-    await Conversation.findOneAndUpdate(
-      { id: from },
-      { id: from, number: from, name: contactName },
-      { upsert: true }
-    );
-
-    // Guardar mensaje entrante
-    await Record.findOneAndUpdate(
-      { userId: from, clientId: userId },
-      {
-        $set: { userId: from, clientId: userId, updateDate: new Date() },
-        $push: { messages: { from: 'user', text } }
-      },
-      { upsert: true }
-    );
-
-    const io = req.app.get('io');
-    if (io) io.to(userId).emit('receive_message', { from, message: text });
-
-    if (user.ia !== false) {
-      const { reply, appointment } = await generateReply(userId, from, text, contactName, user);
-      if (reply) {
-        await sendWhatsAppMessage(user.whatsappPhoneNumberId, user.whatsappToken, from, reply);
-        await Record.findOneAndUpdate(
-          { userId: from, clientId: userId },
-          {
-            $set: { updateDate: new Date() },
-            $push: { messages: { from: 'assistant', text: reply } }
-          }
-        );
-        if (io) {
-          io.to(userId).emit('ia_reply', { to: from, message: reply });
-          if (appointment) io.to(userId).emit('appointment_created', appointment);
-        }
-      }
-    }
-  } catch (error) {
-    console.error('Webhook error:', error.message);
-  }
+  inbox.schedule(events, io);
 };
 
-async function sendWhatsAppMessage(phoneNumberId, token, to, text) {
-  await axios.post(
-    `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
-    {
-      messaging_product: 'whatsapp',
-      to,
-      type: 'text',
-      text: { body: text }
-    },
-    { headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } }
-  );
-}
-
-// Calcula huecos libres respetando el horario del negocio
-async function getAvailableSlots(userId, workers) {
-  const Appointment = require('../models/appointment');
-
-  const user = await User.findOne({ id: userId });
-  const schedule = user?.businessHours?.length ? user.businessHours : DEFAULT_HOURS;
-
-  const now = new Date();
-  const endDate = new Date(now);
-  endDate.setDate(endDate.getDate() + 7);
-
-  const booked = await Appointment.find({
-    userId,
-    date: { $gte: now, $lte: endDate },
-    status: { $ne: 'cancelled' }
-  }).lean();
-
-  const effectiveWorkers = workers.length > 0 ? workers : [{ id: 'default', name: 'General' }];
-  const result = {};
-
-  for (let offset = 0; offset <= 7; offset++) {
-    const d = new Date(now);
-    d.setDate(d.getDate() + offset);
-    d.setHours(0, 0, 0, 0);
-
-    const daySchedule = schedule.find(s => s.day === d.getDay());
-    if (!daySchedule?.enabled) continue;
-
-    const workHours = [];
-    for (let h = daySchedule.open; h < daySchedule.close; h++) workHours.push(h);
-
-    const dateKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    result[dateKey] = {};
-
-    for (const worker of effectiveWorkers) {
-      result[dateKey][worker.name] = {
-        id: worker.id,
-        hours: workHours.filter(hour => {
-          const slot = new Date(d);
-          slot.setHours(hour, 0, 0, 0);
-          if (slot <= now) return false;
-          return !booked.some(appt => {
-            const aDate = new Date(appt.date);
-            return (
-              aDate.getFullYear() === d.getFullYear() &&
-              aDate.getMonth() === d.getMonth() &&
-              aDate.getDate() === d.getDate() &&
-              aDate.getHours() === hour &&
-              (worker.id === 'default' || appt.workerId === worker.id)
-            );
-          });
-        })
-      };
-    }
-  }
-
-  return result;
-}
-
-function formatSlotsForAI(slots) {
-  return Object.entries(slots).map(([dateStr, workerSlots]) => {
-    const [year, month, day] = dateStr.split('-').map(Number);
-    const d = new Date(year, month - 1, day);
-    const dayLabel = `${DAY_ES[d.getDay()]} ${d.getDate()} ${MONTH_ES[d.getMonth()]}`;
-    const lines = Object.entries(workerSlots).map(([workerName, data]) =>
-      data.hours.length === 0
-        ? `  ${workerName}: completo`
-        : `  ${workerName} (id:${data.id}): ${data.hours.map(h => `${h}:00`).join(', ')}`
-    ).join('\n');
-    return `${dayLabel}:\n${lines}`;
-  }).join('\n');
-}
-
-async function generateReply(clientId, contactId, text, contactName, user) {
-  const { default: OpenAI } = require('openai');
-  const Chunk = require('../models/chuncks');
-  const Appointment = require('../models/appointment');
-  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-
-  const workers = user?.workers || [];
-
-  const businessType = user.businessType || 'taller';
-  const businessDesc = businessType === 'clinica'
-    ? 'una clínica multifunción (fisioterapia, psicología, nutrición, etc.)'
-    : 'un taller mecánico';
-  let systemPrompt = `Eres el asistente virtual de ${businessDesc}. Respondes mensajes de WhatsApp de forma amable, breve y clara.`;
-
-  // Huecos disponibles
-  try {
-    const slots = await getAvailableSlots(clientId, workers);
-    const slotsText = formatSlotsForAI(slots);
-
-    if (workers.length > 0) {
-      const workerDesc = workers.map(w =>
-        `- ${w.name}${w.specialty ? ` — especialidad: ${w.specialty}` : ''}`
-      ).join('\n');
-      systemPrompt += `\n\nMecánicos del taller:\n${workerDesc}`;
-      systemPrompt += `\n\nCuando el cliente pregunte por un servicio concreto, asigna automáticamente al mecánico cuya especialidad coincida. Si ninguno tiene una especialidad concreta para ese servicio, ofrece cualquiera que tenga hueco.`;
-    }
-
-    systemPrompt += `\n\nHuecos disponibles (próximos 7 días):\n${slotsText || 'Sin huecos disponibles esta semana.'}`;
-    systemPrompt += `
-
-Cuando el cliente confirme un hueco concreto (mecánico + día + hora), responde confirmando la cita y añade en una línea separada al final:
-[RESERVA: nombreMecanico|workerId|YYYY-MM-DD|HH:00]
-Ejemplo: [RESERVA: Pedro|abc-123|2026-05-06|09:00]
-Si no hay mecánicos configurados usa workerId "default" y nombre "General".
-No incluyas el marcador [RESERVA:...] si el cliente NO ha confirmado todavía un hueco específico.`;
-  } catch (e) {
-    console.error('Error fetching slots:', e.message);
-  }
-
-  // Contexto del PDF
-  try {
-    const embedding = await openai.embeddings.create({ model: 'text-embedding-3-small', input: text });
-    const vector = embedding.data[0].embedding;
-    const chunks = await Chunk.find({ userId: clientId }).lean();
-    if (chunks.length > 0) {
-      const scored = chunks
-        .map(c => ({ text: c.text, score: cosineSimilarity(vector, c.embedding) }))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 3);
-      systemPrompt += '\n\nInformación del negocio:\n' + scored.map(c => c.text).join('\n---\n');
-    }
-  } catch (_) {}
-
-  // Historial de conversación
-  const record = await Record.findOne({ userId: contactId, clientId });
-  const history = (record?.messages || []).slice(-10).map(m => ({
-    role: m.from === 'user' ? 'user' : 'assistant',
-    content: m.text
-  }));
-
-  const response = await openai.chat.completions.create({
-    model: 'gpt-4o-mini',
-    messages: [
-      { role: 'system', content: systemPrompt },
-      ...history,
-      { role: 'user', content: text }
-    ]
-  });
-
-  let reply = response.choices[0]?.message?.content || null;
-  let createdAppointment = null;
-
-  // Detectar confirmación de reserva
-  if (reply) {
-    const match = reply.match(/\[RESERVA:\s*([^|]+)\|([^|]+)\|([^|]+)\|([^\]]+)\]/);
-    if (match) {
-      const [, workerName, workerId, dateStr, timeStr] = match;
-      try {
-        const [year, month, day] = dateStr.trim().split('-').map(Number);
-        const hour = parseInt(timeStr.trim().split(':')[0], 10);
-        const apptDate = new Date(year, month - 1, day, hour, 0, 0);
-        const isDefault = workerId.trim() === 'default';
-
-        createdAppointment = await new Appointment({
-          userId: clientId,
-          clientName: contactName || contactId,
-          clientPhone: contactId,
-          service: 'Reserva WhatsApp',
-          date: apptDate,
-          duration: 60,
-          status: 'confirmed',
-          workerId: isDefault ? null : workerId.trim(),
-          workerName: isDefault ? null : workerName.trim(),
-          source: 'whatsapp'
-        }).save();
-      } catch (e) {
-        console.error('Error creating appointment from WhatsApp:', e.message);
-      }
-      // Eliminar marcador del mensaje al cliente
-      reply = reply.replace(/\[RESERVA:[^\]]+\]/, '').trim();
-    }
-  }
-
-  return { reply, appointment: createdAppointment };
-}
-
-function cosineSimilarity(a, b) {
-  const dot = a.reduce((sum, val, i) => sum + val * b[i], 0);
-  const magA = Math.sqrt(a.reduce((sum, val) => sum + val * val, 0));
-  const magB = Math.sqrt(b.reduce((sum, val) => sum + val * val, 0));
-  return dot / (magA * magB);
-}
-
-// GET /api/whatsapp-config/:userId
+// Configuración y sesiones del negocio autenticado.
 exports.getConfig = async (req, res) => {
-  const { userId } = req.params;
-  try {
-    const user = await User.findOne({ id: userId });
-    if (!user) return res.status(404).json({ message: 'Usuario no encontrado' });
-    res.status(200).json({
-      phoneNumberId: user.whatsappPhoneNumberId || '',
-      hasToken: !!user.whatsappToken,
-      verifyToken: user.whatsappVerifyToken || ''
-    });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
+  const user = await User.findOne({ accountStatus: { $nin: ['suspended', 'deleted'] }, id: req.identity.id });
+  if (!user) return res.sendStatus(404);
+  res.set('Cache-Control', 'private, no-store');
+  const publicBase = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '');
+  res.json({
+    provider: providerFor(user),
+    phoneNumberId: user.whatsappPhoneNumberId || '',
+    hasToken: !!user.whatsappToken,
+    hasVerifyToken: !!user.whatsappVerifyToken,
+    appSecretConfigured: !!process.env.META_APP_SECRET,
+    graphVersion: graphVersion(),
+    webhookUrl: (publicBase || req.protocol + '://' + req.get('host')) + '/api/webhook/' + encodeURIComponent(user.id),
+    publicUrlConfigured: !!publicBase,
+    metaStatus: user.whatsappMetaStatus || 'unchecked',
+    metaCheckedAt: user.whatsappMetaCheckedAt || null,
+    notificationTemplate: user.whatsappNotificationTemplate || '',
+    templateLanguage: user.whatsappTemplateLanguage || 'es',
+    webEnabled: user.whatsappWebEnabled === true,
+    testMode: user.whatsappWebTestMode !== false,
+    testNumber: user.whatsappWebTestNumber || '',
+    web: web.status(user.id),
+  });
 };
 
-// POST /api/whatsapp-config/:userId
 exports.saveConfig = async (req, res) => {
-  const { userId } = req.params;
-  const { phoneNumberId, token, verifyToken } = req.body;
+  const user = await User.findOne({ accountStatus: { $nin: ['suspended', 'deleted'] }, id: req.identity.id });
+  if (!user) return res.sendStatus(404);
+  const body = req.body || {};
+  const provider = body.provider || providerFor(user);
+  if (!['web', 'meta', 'disabled'].includes(provider)) return res.sendStatus(400);
+  const fields = ['phoneNumberId', 'token', 'verifyToken', 'testNumber', 'notificationTemplate', 'templateLanguage'];
+  if (fields.some(field => body[field] !== undefined && (typeof body[field] !== 'string' || body[field].length > 8192))) {
+    return res.status(400).json({ message: 'Revisa los campos de conexión.' });
+  }
+  if (body.testMode !== undefined && typeof body.testMode !== 'boolean') return res.sendStatus(400);
+  if (body.phoneNumberId && !/^\d{1,30}$/.test(body.phoneNumberId.trim())) {
+    return res.status(400).json({ message: 'El identificador de número de Meta debe contener solo dígitos.' });
+  }
+  const testNumber = body.testNumber ? web.phoneNumber(body.testNumber) : '';
+  if (body.testNumber && !testNumber) return res.status(400).json({ message: 'Introduce el número de prueba con prefijo internacional.' });
+  if (body.notificationTemplate && !/^[a-z0-9_]{1,512}$/.test(body.notificationTemplate)) return res.sendStatus(400);
+  if (body.templateLanguage && !/^[a-z]{2,3}(?:_[A-Z]{2})?$/.test(body.templateLanguage)) return res.sendStatus(400);
+  const changes = { whatsappProvider: provider };
+  const names = {
+    phoneNumberId: 'whatsappPhoneNumberId', notificationTemplate: 'whatsappNotificationTemplate',
+    templateLanguage: 'whatsappTemplateLanguage', testMode: 'whatsappWebTestMode',
+  };
+  for (const [input, stored] of Object.entries(names)) if (body[input] !== undefined) changes[stored] = body[input];
+  if (body.testNumber !== undefined) changes.whatsappWebTestNumber = testNumber;
+  if (body.token?.trim()) changes.whatsappToken = body.token.trim();
+  if (body.verifyToken?.trim()) changes.whatsappVerifyToken = body.verifyToken.trim();
+  if (body.token || body.phoneNumberId !== undefined && body.phoneNumberId !== user.whatsappPhoneNumberId) {
+    changes.whatsappMetaStatus = 'unchecked';
+    changes.whatsappMetaCheckedAt = null;
+  }
+  if (provider !== 'web') changes.whatsappWebEnabled = false;
+  await User.updateOne({ id: user.id }, { $set: changes });
+  if (provider !== 'web') await web.stop(user.id);
+  res.json({ message: 'Configuración guardada.' });
+};
+
+exports.connectWeb = async (req, res) => {
+  const user = await User.findOne({ accountStatus: { $nin: ['suspended', 'deleted'] }, id: req.identity.id });
+  if (!user) return res.sendStatus(404);
+  if (providerFor(user) !== 'web') return res.status(409).json({ message: 'Selecciona WhatsApp Web y guarda la configuración.' });
+  if (user.whatsappWebTestMode !== false && !web.phoneNumber(user.whatsappWebTestNumber)) {
+    return res.status(400).json({ message: 'Guarda primero el número autorizado para la prueba.' });
+  }
+  const since = user.whatsappWebEnabled && user.whatsappWebSince ? user.whatsappWebSince : new Date();
+  await User.updateOne({ id: user.id }, { $set: {
+    whatsappProvider: 'web', whatsappWebEnabled: true, whatsappWebSince: since,
+  } });
+  user.whatsappWebEnabled = true;
+  user.whatsappProvider = 'web';
+  user.whatsappWebSince = since;
+  res.status(202).json(await web.start(user, req.app.get('io')));
+};
+
+exports.disconnect = async (req, res) => {
+  const user = await User.findOne({ accountStatus: { $nin: ['suspended', 'deleted'] }, id: req.identity.id });
+  if (!user) return res.sendStatus(404);
+  const changes = providerFor(user) === 'web' ? { whatsappWebEnabled: false } : { whatsappProvider: 'disabled' };
+  await User.updateOne({ id: user.id }, { $set: changes });
+  await web.stop(user.id, req.body?.logout === true);
+  res.json({ message: req.body?.logout ? 'Sesión local eliminada.' : 'Conexión detenida.' });
+};
+
+exports.checkConnection = async (req, res) => {
+  const user = await User.findOne({ accountStatus: { $nin: ['suspended', 'deleted'] }, id: req.identity.id });
+  if (!user) return res.sendStatus(404);
+  if (providerFor(user) !== 'meta') return res.status(409).json({ message: 'Selecciona Meta para comprobar sus credenciales.' });
   try {
-    await User.findOneAndUpdate(
-      { id: userId },
-      { whatsappPhoneNumberId: phoneNumberId, whatsappToken: token, whatsappVerifyToken: verifyToken }
-    );
-    res.status(200).json({ message: 'Credenciales guardadas correctamente' });
+    await checkMeta(user);
+    await User.updateOne({ id: user.id }, { $set: { whatsappMetaStatus: 'verified', whatsappMetaCheckedAt: new Date() } });
+    res.json({ message: 'Meta ha validado el identificador de número y el token.' });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    await User.updateOne({ id: user.id }, { $set: { whatsappMetaStatus: 'error', whatsappMetaCheckedAt: new Date() } });
+    res.status(error.status === 400 ? 400 : 502).json({
+      message: error.status === 400 ? error.message : 'Meta no ha validado la conexión. Revisa las credenciales y los permisos del número.',
+    });
   }
 };

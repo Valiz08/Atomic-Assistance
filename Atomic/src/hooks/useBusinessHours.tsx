@@ -15,7 +15,6 @@ export const DEFAULT_BUSINESS_HOURS: DaySchedule[] = [
   { day: 0, enabled: false, open: 8, close: 14 },
 ];
 
-export const useBusinessHours = () => {
   const getHours = async (userId: string): Promise<DaySchedule[]> => {
     try {
       const res = await fetch(`/api/business-hours/${userId}`);
@@ -25,6 +24,7 @@ export const useBusinessHours = () => {
     }
   };
 
+export const useBusinessHours = () => {
   const saveHours = async (userId: string, hours: DaySchedule[]): Promise<boolean> => {
     try {
       const res = await fetch(`/api/business-hours/${userId}`, {
